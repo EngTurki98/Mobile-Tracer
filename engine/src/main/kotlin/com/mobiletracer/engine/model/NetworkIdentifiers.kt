@@ -52,6 +52,7 @@ enum class InterfaceType(val canonicalPrefix: String, val shortPrefix: String, v
     TEN_GIGABIT_ETHERNET("TenGigabitEthernet", "Te", 10000),
     SERIAL("Serial", "Se", 2),
     LOOPBACK("Loopback", "Lo", 1000),
+    TUNNEL("Tunnel", "Tu", 1000),
     VLAN("Vlan", "Vl", 1000),
     PORT_CHANNEL("Port-channel", "Po", 1000),
     CONSOLE("Console", "Con", 0);
@@ -63,6 +64,7 @@ enum class InterfaceType(val canonicalPrefix: String, val shortPrefix: String, v
             return when {
                 "fastethernet".startsWith(lower) && lower.startsWith("f") -> FAST_ETHERNET
                 "gigabitethernet".startsWith(lower) && lower.startsWith("g") -> GIGABIT_ETHERNET
+                "tunnel".startsWith(lower) && lower.startsWith("tu") -> TUNNEL
                 "tengigabitethernet".startsWith(lower) && lower.startsWith("t") -> TEN_GIGABIT_ETHERNET
                 "ethernet".startsWith(lower) && lower.startsWith("e") -> ETHERNET
                 "serial".startsWith(lower) && lower.startsWith("s") -> SERIAL

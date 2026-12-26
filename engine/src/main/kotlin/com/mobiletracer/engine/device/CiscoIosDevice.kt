@@ -104,7 +104,7 @@ abstract class CiscoIosDevice(
     val isSshV2Enabled: Boolean
         get() = !domainName.isNullOrBlank() && (rsaKeyModulusBits ?: 0) >= 768
 
-    fun authenticateVty(protocol: String, username: String, password: String): Pair<Boolean, String> {
+    open fun authenticateVty(protocol: String, username: String, password: String): Pair<Boolean, String> {
         val vty = lines.values.firstOrNull { it.key.type == LineType.VTY }
             ?: return false to "No VTY lines configured"
         val protoLower = protocol.lowercase()
@@ -161,6 +161,26 @@ abstract class CiscoIosDevice(
         }
         registerInterface(lo)
         return lo
+    }
+
+    fun getOrCreateTunnel(number: Int): NetworkInterface {
+        val name = InterfaceName(com.mobiletracer.engine.model.InterfaceType.TUNNEL, number.toString())
+        _interfaces[name]?.let { return it }
+        val tun = NetworkInterface(
+            deviceId = id,
+            name = name,
+            macAddress = nextModuleMacAddress(),
+            maxSpeed = LinkSpeed.MBPS_1000,
+            mediaRole = MediaRole.MDI,
+            initialAdminState = AdminState.UP,
+            autoMdixEnabled = true,
+            isSwitchport = false
+        ).apply {
+            lineStatus = com.mobiletracer.engine.physical.LineStatus.UP
+            protocolStatus = com.mobiletracer.engine.physical.ProtocolStatus.UP
+        }
+        registerInterface(tun)
+        return tun
     }
 
     fun formatIpv6InterfaceBrief(): String = buildString {

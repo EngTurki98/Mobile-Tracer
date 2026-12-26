@@ -353,7 +353,8 @@ data class OspfLinkAdvertisement(
     val isInterArea: Boolean = false,
     val isExternal: Boolean = false,
     val externalMetricType: Int = 2,
-    val areaId: Int = 0
+    val areaId: Int = 0,
+    val routeTag: Int = 0
 )
 
 @Serializable
@@ -457,6 +458,163 @@ data class VrrpPacket(
                 "Virtual IP" to virtualIp.toDottedDecimal(),
                 "Master IP" to senderIp.toDottedDecimal()
             )
+        )
+    )
+}
+
+@Serializable
+enum class BgpMessageType { OPEN, UPDATE, KEEPALIVE, NOTIFICATION }
+
+@Serializable
+enum class BgpOrigin(val symbol: String, val rank: Int) {
+    IGP("i", 0),
+    EGP("e", 1),
+    INCOMPLETE("?", 2)
+}
+
+@Serializable
+data class BgpPathAnnouncement(
+    val network: Ipv4Address,
+    val prefixLength: Int,
+    val nextHop: Ipv4Address,
+    val asPath: List<Int> = emptyList(),
+    val localPreference: Int = 100,
+    val med: Long = 0L,
+    val origin: BgpOrigin = BgpOrigin.IGP,
+    val originatorId: Ipv4Address? = null,
+    val clusterList: List<Ipv4Address> = emptyList(),
+    val routeTag: Int = 0
+)
+
+/**
+ * RFC 4271 BGP-4 protocol message (carried over TCP port 179).
+ */
+@Serializable
+data class BgpPacket(
+    val type: BgpMessageType,
+    val senderAsn: Int,
+    val routerId: Ipv4Address,
+    val holdTimeSec: Int = 180,
+    val updates: List<BgpPathAnnouncement> = emptyList(),
+    val withdrawnPrefixes: List<Pair<Ipv4Address, Int>> = emptyList(),
+    val errorDetail: String = ""
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.TCP
+    override val sizeBytes: Int get() = 29 + updates.size * 32 + withdrawnPrefixes.size * 8
+    override val protocolTag: String get() = "BGP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_4_TRANSPORT,
+            protocol = "TCP",
+            summary = "TCP BGP Port 179",
+            fields = mapOf("Destination Port" to "179 (BGP)")
+        ),
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_7_APPLICATION,
+            protocol = "BGP-4",
+            summary = "BGP ${type.name} AS=$senderAsn RID=$routerId (${updates.size} NLRI)",
+            fields = buildMap {
+                put("Message Type", type.name)
+                put("My AS", senderAsn.toString())
+                put("BGP Identifier", routerId.toDottedDecimal())
+                put("Hold Time", "${holdTimeSec}s")
+                if (updates.isNotEmpty()) put("Announced Prefixes", updates.joinToString { "${it.network}/${it.prefixLength}" })
+                if (errorDetail.isNotEmpty()) put("Error", errorDetail)
+            }
+        )
+    )
+}
+
+/**
+ * RFC 2784 Generic Routing Encapsulation (GRE, IP Protocol 47) carrying an encapsulated inner [Ipv4Packet].
+ */
+@Serializable
+data class GrePacket(
+    val innerPacket: Ipv4Packet,
+    val protocolType: Int = 0x0800,
+    val tunnelKey: Int? = null
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.GRE
+    override val sizeBytes: Int get() = 4 + (if (tunnelKey != null) 4 else 0) + innerPacket.sizeBytes
+    override val protocolTag: String get() = "GRE"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = buildList {
+        add(
+            OsiLayerDetail(
+                layer = OsiLayer.LAYER_3_NETWORK,
+                protocol = "GRE",
+                summary = "GRE Encap -> ${innerPacket.srcIp} -> ${innerPacket.dstIp} (${innerPacket.protocolTag})",
+                fields = buildMap {
+                    put("Protocol Type", "0x${protocolType.toString(16).padStart(4, '0')} (IPv4)")
+                    if (tunnelKey != null) put("Key", tunnelKey.toString())
+                    put("Inner Src -> Dst", "${innerPacket.srcIp} -> ${innerPacket.dstIp}")
+                }
+            )
+        )
+        addAll(innerPacket.toOsiDetails())
+    }
+}
+
+/**
+ * RFC 4303 IPsec Encapsulating Security Payload (ESP, IP Protocol 50) carrying an encrypted inner [Ipv4Packet].
+ */
+@Serializable
+data class EspPacket(
+    val spi: Long,
+    val sequenceNumber: Long,
+    val transformSet: String,
+    val pskFingerprint: String,
+    val encryptedInnerPacket: Ipv4Packet
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.ESP
+    override val sizeBytes: Int get() = 24 + encryptedInnerPacket.sizeBytes
+    override val protocolTag: String get() = "ESP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_3_NETWORK,
+            protocol = "IPsec ESP",
+            summary = "ESP SPI=0x${spi.toString(16)} Seq=$sequenceNumber ($transformSet)",
+            fields = mapOf(
+                "SPI" to "0x${spi.toString(16).padStart(8, '0')}",
+                "Sequence Number" to sequenceNumber.toString(),
+                "Transform Set" to transformSet,
+                "Payload" to "Encrypted (${encryptedInnerPacket.sizeBytes} bytes)"
+            )
+        )
+    )
+}
+
+/**
+ * AAA (RADIUS UDP 1812 / TACACS+ TCP 49) authentication request/response payload.
+ */
+@Serializable
+data class AaaPayload(
+    val protocol: String, // "RADIUS" or "TACACS+"
+    val requestId: Int,
+    val isResponse: Boolean,
+    val username: String,
+    val password: String = "",
+    val sharedSecret: String = "",
+    val accessAccept: Boolean = false,
+    val detail: String = ""
+) : UdpAppPayload {
+    override val protocolTag: String get() = protocol
+    override val sizeBytes: Int get() = 48 + username.length
+    override fun toOsiDetail(): OsiLayerDetail = OsiLayerDetail(
+        layer = OsiLayer.LAYER_7_APPLICATION,
+        protocol = protocol,
+        summary = if (isResponse) {
+            "$protocol ${if (accessAccept) "Access-Accept" else "Access-Reject"} ($username)"
+        } else {
+            "$protocol Access-Request ($username)"
+        },
+        fields = mapOf(
+            "Protocol" to protocol,
+            "Request ID" to requestId.toString(),
+            "Username" to username,
+            "Result" to if (isResponse) (if (accessAccept) "ACCEPT" else "REJECT") else "REQUEST"
         )
     )
 }

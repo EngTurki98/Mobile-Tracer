@@ -120,6 +120,36 @@ sealed class CliMode {
         override val parentMode: CliMode = GlobalConfig
     }
 
+    data class PolicyMapClassConfig(
+        val parentPolicy: PolicyMapConfig,
+        val className: String
+    ) : CliMode() {
+        override val promptSuffix: String = "(config-pmap-c)#"
+        override val isConfigMode: Boolean = true
+        override val parentMode: CliMode = parentPolicy
+    }
+
+    data class VrfConfig(val vrfName: String) : CliMode() {
+        override val promptSuffix: String = "(config-vrf)#"
+        override val isConfigMode: Boolean = true
+        override val parentMode: CliMode = GlobalConfig
+    }
+
+    data class IsakmpPolicyConfig(val priority: Int) : CliMode() {
+        override val promptSuffix: String = "(config-isakmp)#"
+        override val isConfigMode: Boolean = true
+        override val parentMode: CliMode = GlobalConfig
+    }
+
+    data class CryptoMapConfig(
+        val mapName: String,
+        val sequence: Int
+    ) : CliMode() {
+        override val promptSuffix: String = "(config-crypto-map)#"
+        override val isConfigMode: Boolean = true
+        override val parentMode: CliMode = GlobalConfig
+    }
+
     data class DhcpPoolConfig(val poolName: String) : CliMode() {
         override val promptSuffix: String = "(config-dhcp)#"
         override val isConfigMode: Boolean = true

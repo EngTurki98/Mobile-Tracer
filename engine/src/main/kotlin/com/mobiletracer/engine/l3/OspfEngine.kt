@@ -118,6 +118,8 @@ class OspfEngine(
         return (referenceBandwidthMbps / speedMbps).toInt().coerceAtLeast(1)
     }
 
+    var incomingRouteFilter: ((Ipv4Address, Int) -> Boolean)? = null
+
     /**
      * Sends OSPF Hellos on all active, non-passive interfaces matching an OSPF `network` statement
      * and refreshes the local Router LSA.
@@ -134,6 +136,18 @@ class OspfEngine(
             if (iface.name in passiveInterfaces) continue
             sendHelloOnInterface(rid, iface, areaId, interfaces)
         }
+    }
+
+    /**
+     * Rebuilds the local LSA (including newly redistributed external routes or virtual-link ABR status)
+     * and floods updated LSUs to all active FULL neighbors.
+     */
+    fun floodUpdatedLsdb(interfaces: Collection<NetworkInterface>) {
+        if (!enabled) return
+        val rid = effectiveRouterId(interfaces)
+        rebuildLocalLsa(rid, interfaces)
+        runSpf(rid, interfaces)
+        floodLsdbToOtherNeighbors(rid, excludeInterface = null, allInterfaces = interfaces)
     }
 
     private fun sendHelloOnInterface(
@@ -336,9 +350,19 @@ class OspfEngine(
 
     private fun buildFilteredLsdbForArea(targetAreaId: Int): Map<Ipv4Address, List<OspfLinkAdvertisement>> {
         val areaType = areaTypes[targetAreaId] ?: OspfAreaType.NORMAL
-        return lsdb.mapValues { (_, links) ->
+        val abrActive = isAbr()
+        val localAreas = networks.map { it.areaId }.toSet()
+        val hasDiscontiguousNonZeroAreas = localAreas.size > 1 && 0 !in localAreas && !hasActiveVirtualLink()
+
+        val result = linkedMapOf<Ipv4Address, List<OspfLinkAdvertisement>>()
+        for ((advRid, links) in lsdb) {
             val filtered = mutableListOf<OspfLinkAdvertisement>()
             for (link in links) {
+                // RFC 2328: A router connecting two non-backbone areas without Area 0 or a Virtual Link
+                // MUST NOT advertise inter-area routes between non-zero areas!
+                if (hasDiscontiguousNonZeroAreas && link.areaId != targetAreaId) {
+                    continue
+                }
                 when (areaType) {
                     OspfAreaType.NORMAL -> filtered.add(link)
                     OspfAreaType.STUB -> {
@@ -353,7 +377,7 @@ class OspfEngine(
                 }
             }
             // ABR injects default route 0.0.0.0/0 into Stub / Totally Stubby / NSSA areas
-            if (areaType != OspfAreaType.NORMAL && isAbr()) {
+            if (areaType != OspfAreaType.NORMAL && abrActive && filtered.isNotEmpty()) {
                 val hasDefault = filtered.any { it.networkIp == Ipv4Address.UNSPECIFIED && it.prefixLength == 0 }
                 if (!hasDefault) {
                     filtered.add(
@@ -367,13 +391,27 @@ class OspfEngine(
                     )
                 }
             }
-            filtered
+            if (filtered.isNotEmpty()) {
+                result[advRid] = filtered
+            }
         }
+        return result
+    }
+
+    fun hasActiveVirtualLink(): Boolean {
+        for ((transitArea, peers) in virtualLinkPeers) {
+            if (peers.isEmpty()) continue
+            val areaPresent = networks.any { it.areaId == transitArea }
+            if (areaPresent && peers.any { peerRid -> lsdb.containsKey(peerRid) || neighbors.values.any { it.routerId == peerRid } }) {
+                return true
+            }
+        }
+        return false
     }
 
     fun isAbr(): Boolean {
         val distinctAreas = networks.map { it.areaId }.distinct()
-        return distinctAreas.size > 1 && 0 in distinctAreas
+        return (distinctAreas.size > 1 && 0 in distinctAreas) || (distinctAreas.size > 1 && hasActiveVirtualLink())
     }
 
     private fun mergeIncomingLsas(
@@ -382,7 +420,7 @@ class OspfEngine(
     ): Boolean {
         var changed = false
         for ((advRid, links) in incoming) {
-            if (advRid == localRid) continue
+            if (advRid == localRid || links.isEmpty()) continue
             val existing = lsdb[advRid]
             if (existing != links) {
                 lsdb[advRid] = links
@@ -529,13 +567,17 @@ class OspfEngine(
                         adminDistance = proto.defaultAd,
                         metric = totalMetric,
                         nextHopIp = directNbr.neighborIp,
-                        egressInterface = directNbr.interfaceName
+                        egressInterface = directNbr.interfaceName,
+                        tag = lsa.routeTag
                     )
                 )
             }
         }
 
-        onRoutesRecomputed(computed)
+        val filtered = incomingRouteFilter?.let { filter ->
+            computed.filter { filter(it.network, it.prefixLength) }
+        } ?: computed
+        onRoutesRecomputed(filtered)
     }
 
     private fun electDrBdr(

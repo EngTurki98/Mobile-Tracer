@@ -181,6 +181,7 @@ class NetworkInterface(
 
     var ipAddress: Ipv4InterfaceAddress? = null
     var ipv6Address: com.mobiletracer.engine.model.Ipv6Prefix? = null
+    var vrfName: String = "default"
 
     val linkLocalIpv6: com.mobiletracer.engine.model.Ipv6Address
         get() = com.mobiletracer.engine.model.Ipv6Address.eui64LinkLocal(macAddress)

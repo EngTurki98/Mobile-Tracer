@@ -154,14 +154,17 @@ class CommandNode(
         negateExecutor: ((CliCommandContext) -> CliActionResult)? = null,
         block: CommandNode.() -> Unit = {}
     ): CommandNode {
-        val node = CommandNode(
+        val existing = children.firstOrNull { it.matcher == matcher }
+        val node = existing ?: CommandNode(
             matcher = matcher,
             negatable = negatable || negateExecutor != null,
             allowPipeOutput = allowPipe,
             executor = executor,
             negateExecutor = negateExecutor
-        )
-        children.add(node)
+        ).also { children.add(it) }
+
+        if (executor != null) node.executor = executor
+        if (negateExecutor != null) node.negateExecutor = negateExecutor
         node.block()
         return node
     }
@@ -256,7 +259,7 @@ internal object InterfaceArgMatcher {
         allowSubinterface: Boolean
     ): Boolean {
         if (device.getInterface(candidate) != null) return true
-        if (allowSubinterface && candidate.type == InterfaceType.LOOPBACK) {
+        if (allowSubinterface && (candidate.type == InterfaceType.LOOPBACK || candidate.type == InterfaceType.TUNNEL)) {
             val num = candidate.slotPort.toIntOrNull()
             return num != null && num >= 0
         }
@@ -274,7 +277,7 @@ internal object InterfaceArgMatcher {
 
     fun isPartialInterfacePrefix(text: String, device: CiscoIosDevice): List<String> {
         val lower = text.lowercase()
-        val matchingTypes = (device.interfaces.keys.map { it.type.canonicalPrefix } + listOf("Loopback"))
+        val matchingTypes = (device.interfaces.keys.map { it.type.canonicalPrefix } + listOf("Loopback", "Tunnel"))
             .distinct()
             .filter { it.lowercase().startsWith(lower) }
         if (matchingTypes.isNotEmpty()) return matchingTypes

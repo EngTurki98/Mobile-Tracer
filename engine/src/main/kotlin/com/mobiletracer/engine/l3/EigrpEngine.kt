@@ -280,6 +280,8 @@ class EigrpEngine(
         }
     }
 
+    var incomingRouteFilter: ((Ipv4Address, Int) -> Boolean)? = null
+
     /**
      * Runs DUAL Successor / Feasible Successor selection and installs routes honoring `variance`.
      */
@@ -287,6 +289,7 @@ class EigrpEngine(
         val installed = mutableListOf<Ipv4RouteEntry>()
         for ((prefixKey, paths) in topologyTable) {
             if (paths.isEmpty()) continue
+            if (incomingRouteFilter?.invoke(prefixKey.first, prefixKey.second) == false) continue
             val sorted = paths.sortedBy { it.feasibleDistance }
             val successor = sorted.first()
             val bestFd = successor.feasibleDistance

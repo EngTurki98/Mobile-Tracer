@@ -76,10 +76,11 @@ open class PcDevice(
     var associatedAp: AccessPointDevice? = null
 
     /**
-     * Source IPv4 addresses observed on inbound IPv4 packets delivered to this host
-     * (used for verifying authentic NAT/PAT translations at destination hosts).
+     * Source IPv4 addresses and DSCP markings observed on inbound IPv4 packets delivered to this host
+     * (used for verifying authentic NAT/PAT translations and QoS DSCP markings at destination hosts).
      */
     val observedSourceIps: MutableList<Ipv4Address> = mutableListOf()
+    val observedDscpValues: MutableList<Int> = mutableListOf()
 
     override fun transmitFrame(
         egressInterface: InterfaceName,
@@ -730,6 +731,7 @@ open class PcDevice(
         if (!packet.srcIp.isUnspecified) {
             observedSourceIps.add(packet.srcIp)
         }
+        observedDscpValues.add(packet.dscp)
 
         engine.recordTrace(
             deviceId = id,
