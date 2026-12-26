@@ -182,6 +182,11 @@ class NetworkInterface(
     var ipAddress: Ipv4InterfaceAddress? = null
     var ipv6Address: com.mobiletracer.engine.model.Ipv6Prefix? = null
     var vrfName: String = "default"
+    var mtuBytes: Int = 1500
+
+    // Cisco ASA security zone metadata (nameif + security-level 0..100)
+    var zoneName: String? = null
+    var securityLevel: Int = 0
 
     val linkLocalIpv6: com.mobiletracer.engine.model.Ipv6Address
         get() = com.mobiletracer.engine.model.Ipv6Address.eui64LinkLocal(macAddress)

@@ -321,6 +321,7 @@ object IosCommandRegistry {
             IosPhase4Commands.addShowCommands(this)
             IosPhase6Commands.addShowCommands(this)
             IosPhase7Commands.addShowCommands(this)
+            IosEnterpriseCommands.addShowCommands(this)
         }
         IosPhase7Commands.addExecCommands(root)
     }
@@ -475,6 +476,12 @@ object IosCommandRegistry {
                 help = "Enable IP routing",
                 negatable = true,
                 executor = { ctx ->
+                    if (!ctx.device.hardwareModel.supportsIpRouting) {
+                        return@keyword CliActionResult(
+                            output = "% IP routing is not supported on ${ctx.device.hardwareModel.displayName} (Layer 2 switch).",
+                            isError = true
+                        )
+                    }
                     ctx.device.ipRoutingEnabled = true
                     CliActionResult()
                 },
@@ -717,6 +724,7 @@ object IosCommandRegistry {
         IosPhase4Commands.addGlobalConfigCommands(this)
         IosPhase6Commands.addGlobalConfigCommands(this)
         IosPhase7Commands.addGlobalConfigCommands(this)
+        IosEnterpriseCommands.addGlobalConfigCommands(this)
 
         keyword(name = "line", help = "Configure a terminal line") {
             keyword(name = "console", help = "Primary terminal line") {
@@ -1157,6 +1165,7 @@ object IosCommandRegistry {
         IosPhase4Commands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
         IosPhase6Commands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
         IosPhase7Commands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
+        IosEnterpriseCommands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
     }
 
     private fun buildVlanConfigTree(): CommandNode = CommandNode.root {

@@ -3,6 +3,7 @@ package com.mobiletracer.app.ui.inspector
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,8 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FilterList
@@ -35,9 +38,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.mobiletracer.engine.packet.WirePacketCodec
 import com.mobiletracer.engine.sim.SimulationModeController
 import com.mobiletracer.engine.sim.SimulationPacketHop
 
@@ -75,8 +79,8 @@ fun protocolBadgeColor(protocolTag: String, isDropped: Boolean = false): Color {
 }
 
 /**
- * Compact Simulation Mode control strip displaying event stepper buttons, auto-play,
- * protocol filter toggle, PDU inspector button, and horizontal captured event timeline chips.
+ * Simulation Mode control strip with step back/forward, play/pause, speed multiplier (`0.5x–4x`),
+ * protocol filters, PDU inspector trigger, and horizontal captured hop timeline.
  */
 @Composable
 fun SimulationControlsBar(
@@ -84,11 +88,13 @@ fun SimulationControlsBar(
     activeHop: SimulationPacketHop?,
     activeIndex: Int,
     isAutoPlaying: Boolean,
+    simSpeedMultiplier: Float = 1f,
     visibleProtocolCount: Int,
     totalProtocolCount: Int,
     onStepBack: () -> Unit,
     onTogglePlay: () -> Unit,
     onStepForward: () -> Unit,
+    onCycleSpeed: () -> Unit = {},
     onOpenFilters: () -> Unit,
     onInspectActive: () -> Unit,
     onClearTimeline: () -> Unit,
@@ -105,26 +111,41 @@ fun SimulationControlsBar(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onStepBack, enabled = activeIndex > 0) {
+                IconButton(onClick = onStepBack, enabled = activeIndex > 0, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.SkipPrevious, contentDescription = "Step backward")
                 }
-                IconButton(onClick = onTogglePlay) {
+                IconButton(onClick = onTogglePlay, modifier = Modifier.size(34.dp)) {
                     Icon(
                         imageVector = if (isAutoPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                         contentDescription = if (isAutoPlaying) "Pause simulation" else "Auto-play simulation",
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
-                IconButton(onClick = onStepForward) {
+                IconButton(onClick = onStepForward, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.SkipNext, contentDescription = "Step forward")
                 }
+                Surface(
+                    onClick = onCycleSpeed,
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    val speedStr = if (simSpeedMultiplier == 0.5f) "0.5x" else "${simSpeedMultiplier.toInt()}x"
+                    Text(
+                        text = speedStr,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
 
-                Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                Column(modifier = Modifier.weight(1f).padding(horizontal = 6.dp)) {
                     Text(
                         text = if (activeHop != null) {
-                            "Event ${activeIndex + 1}/${hops.size} • ${activeHop.protocolTag} (${activeHop.timestampMs}ms)"
+                            "#${activeIndex + 1}/${hops.size} • ${activeHop.protocolTag} @ ${activeHop.timestampMs}ms"
                         } else {
-                            "SIM PAUSED • ${hops.size} captured"
+                            "SIM PAUSED • ${hops.size} hops"
                         },
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
@@ -135,7 +156,7 @@ fun SimulationControlsBar(
                     Text(
                         text = activeHop?.let {
                             "${it.sourceDeviceId.value}:${it.sourceInterface.shortName} → ${it.targetDeviceId.value}:${it.targetInterface.shortName}"
-                        } ?: "Tap Step ▶ or inject a PDU envelope",
+                        } ?: "Tap Step ▶ or inject traffic",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -144,16 +165,16 @@ fun SimulationControlsBar(
                     )
                 }
 
-                IconButton(onClick = onInspectActive, enabled = activeHop != null) {
+                IconButton(onClick = onInspectActive, enabled = activeHop != null, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Visibility, contentDescription = "Inspect active PDU")
                 }
-                IconButton(onClick = onOpenFilters) {
+                IconButton(onClick = onOpenFilters, modifier = Modifier.size(34.dp)) {
                     Icon(
                         Icons.Default.FilterList,
                         contentDescription = "Filter protocols ($visibleProtocolCount/$totalProtocolCount)"
                     )
                 }
-                IconButton(onClick = onClearTimeline, enabled = hops.isNotEmpty()) {
+                IconButton(onClick = onClearTimeline, enabled = hops.isNotEmpty(), modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.DeleteSweep, contentDescription = "Clear event timeline")
                 }
             }
@@ -202,7 +223,11 @@ fun SimulationControlsBar(
 }
 
 /**
- * Full OSI Layer 1–7 & Inbound/Outbound Header PDU Inspector dialog.
+ * Full 4-Tab Engineering Packet Inspector:
+ * 1. **OSI Layers & Headers** (Layers 1–7 actual field breakdown + RFC 1071 IPv4 checksum)
+ * 2. **Before / After Diff** (exact inbound vs outbound header mutations across routing/NAT/QoS/802.1Q)
+ * 3. **Device Pipeline** (ordered internal processing stages: PASS / MODIFY / DROP / DELIVER)
+ * 4. **Hex / ASCII** (genuine big-endian wire serialization via [WirePacketCodec])
  */
 @Composable
 fun PduInspectorDialog(
@@ -211,6 +236,8 @@ fun PduInspectorDialog(
 ) {
     var selectedTab by remember(hop.hopId) { mutableIntStateOf(0) }
     val osiRows = remember(hop.hopId) { SimulationModeController.buildFullOsiStack(hop) }
+    val wireBytes = remember(hop.hopId) { WirePacketCodec.serializeToWireBytes(hop.frame) }
+    val hexDump = remember(hop.hopId) { WirePacketCodec.formatHexAsciiDump(wireBytes) }
     val badgeColor = protocolBadgeColor(hop.protocolTag, hop.isDropped)
 
     AlertDialog(
@@ -221,14 +248,14 @@ fun PduInspectorDialog(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column {
                     Text(
-                        text = "PDU Inspector • ${hop.protocolTag}",
-                        fontSize = 16.sp,
+                        text = "Packet Inspector • ${hop.protocolTag}",
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${hop.sourceDeviceId.value}:${hop.sourceInterface.shortName} → ${hop.targetDeviceId.value}:${hop.targetInterface.shortName} @ ${hop.timestampMs}ms",
+                        text = "${hop.sourceDeviceId.value}:${hop.sourceInterface.shortName} → ${hop.targetDeviceId.value}:${hop.targetInterface.shortName} @ ${hop.timestampMs}ms (${wireBytes.size}B)",
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -253,131 +280,225 @@ fun PduInspectorDialog(
                     }
                 }
 
-                TabRow(selectedTabIndex = selectedTab) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("OSI Model (L1–L7)", fontSize = 12.sp) }
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("PDU Headers", fontSize = 12.sp) }
-                    )
+                ScrollableTabRow(selectedTabIndex = selectedTab, edgePadding = 0.dp) {
+                    Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("OSI & Headers", fontSize = 11.sp) })
+                    Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Before/After (${hop.mutations.size})", fontSize = 11.sp) })
+                    Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Pipeline (${hop.pipelineStages.size})", fontSize = 11.sp) })
+                    Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Hex / ASCII", fontSize = 11.sp) })
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                if (selectedTab == 0) {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(osiRows) { row ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (row.active) {
-                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                                },
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (row.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(8.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = "L${row.layer.number}",
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            color = if (row.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = row.layer.label.substringAfter(" - "),
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 12.sp,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = row.protocol,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                            color = if (row.active) badgeColor else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    if (row.active) {
+                when (selectedTab) {
+                    0 -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(osiRows.filter { it.active }) { row ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(9.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = "L${row.layer.number} • ${row.protocol}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = badgeColor,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = row.layer.label.substringAfter(" - "),
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                         Spacer(modifier = Modifier.height(3.dp))
                                         Text(
                                             text = row.summary,
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.onSurface
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        if (row.fields.isNotEmpty()) {
+                                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                            for ((k, v) in row.fields) {
+                                                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
+                                                    Text(
+                                                        text = "${k.substringAfter(": ")}:",
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.width(118.dp)
+                                                    )
+                                                    Text(
+                                                        text = v,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    1 -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (hop.mutations.isEmpty()) {
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = if (hop.isDropped) {
+                                                "Frame was DROPPED at ${hop.targetDeviceId.value} — no outbound frame produced."
+                                            } else if (hop.outboundFrame == null) {
+                                                "Frame was delivered locally to ${hop.targetDeviceId.value} (destination endpoint)."
+                                            } else {
+                                                "Layer 2 transparent forward — Ethernet & IP headers unchanged across ${hop.targetDeviceId.value}."
+                                            },
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.padding(12.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                items(hop.mutations) { m ->
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Text(
+                                                text = "${m.layer} • ${m.field}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = Color(0xFF38BDF8)
+                                            )
+                                            Text(
+                                                text = "BEFORE: ${m.beforeValue}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = Color(0xFFFCA5A5)
+                                            )
+                                            Text(
+                                                text = "AFTER:  ${m.afterValue}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = Color(0xFF86EFAC),
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = m.explanation,
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    2 -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(hop.pipelineStages) { st ->
+                                val stColor = when (st.outcome) {
+                                    "DROP" -> Color(0xFFEF4444)
+                                    "MODIFY" -> Color(0xFFF59E0B)
+                                    "DELIVER" -> Color(0xFF22C55E)
+                                    else -> Color(0xFF38BDF8)
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, stColor.copy(alpha = 0.6f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Surface(shape = RoundedCornerShape(4.dp), color = stColor) {
+                                                Text(
+                                                    text = "${st.stageNumber}. ${st.outcome}",
+                                                    color = Color.White,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 9.sp,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = st.stageName,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 11.sp,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "L${st.layer.number}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = st.detail,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp
                                         )
                                     }
                                 }
                             }
                         }
-
-                        if (hop.outboundActions.isNotEmpty()) {
-                            item {
-                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                                Text(
-                                    text = "Device Processing / Outbound Actions",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                hop.outboundActions.forEach { note ->
-                                    Text(
-                                        text = "• $note",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.sp
-                                    )
-                                }
-                            }
-                        }
                     }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(hop.inboundOsiDetails) { detail ->
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(
-                                        text = "${detail.protocol} (${detail.layer.label})",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    for ((k, v) in detail.fields) {
-                                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-                                            Text(
-                                                text = "$k:",
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.width(126.dp)
-                                            )
-                                            Text(
-                                                text = v,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 11.sp,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
+
+                    else -> {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF060B14),
+                            border = BorderStroke(1.dp, Color(0xFF1E293B)),
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)
+                        ) {
+                            SelectionContainer {
+                                LazyColumn(modifier = Modifier.padding(8.dp)) {
+                                    item {
+                                        Text(
+                                            text = "Wire Bytes (${wireBytes.size} bytes, Ethernet II big-endian):",
+                                            color = Color(0xFF38BDF8),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = hexDump,
+                                            color = Color(0xFFE2E8F0),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp,
+                                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                                        )
                                     }
                                 }
                             }
@@ -393,7 +514,7 @@ fun PduInspectorDialog(
 }
 
 /**
- * Protocol visibility filter dialog for Simulation Mode (ICMP, ARP, STP, DTP, VTP, LACP, CDP, LLDP, OSPF, BGP).
+ * Protocol visibility filter dialog for Simulation Mode.
  */
 @Composable
 fun ProtocolFilterDialog(

@@ -27,7 +27,10 @@ data class SimulationPacketHop(
     val dropReason: String?,
     val frame: EthernetFrame,
     val inboundOsiDetails: List<OsiLayerDetail>,
-    val outboundActions: List<String>
+    val outboundActions: List<String>,
+    val outboundFrame: EthernetFrame? = null,
+    val mutations: List<com.mobiletracer.engine.packet.PacketFieldMutation> = emptyList(),
+    val pipelineStages: List<com.mobiletracer.engine.packet.DevicePipelineStage> = emptyList()
 )
 
 /**
@@ -94,7 +97,8 @@ class SimulationModeController(
      * Steps forward one visible packet event:
      * - If the user previously stepped backward, advances the cursor through already-captured hops.
      * - Otherwise advances the live [SimulationEngine] until the next [SimEvent.FrameDelivery]
-     *   matching [visibleProtocols] executes, capturing its full inbound/outbound OSI details.
+     *   matching [visibleProtocols] executes, capturing its full inbound/outbound OSI details,
+     *   real Before/After frame mutations, and ordered device processing pipeline stages.
      */
     fun stepForward(maxInternalSteps: Int = 500): SimulationPacketHop? {
         val existingFiltered = filteredHops
@@ -113,6 +117,10 @@ class SimulationModeController(
                 val newTraces = engine.traceHistory.drop(traceCountBefore)
                 val targetTraces = newTraces.filter { it.deviceId == nextEvent.targetDeviceId }
                 val droppedTrace = targetTraces.firstOrNull { it.action == PacketTraceAction.DROPPED }
+                val outboundTrace = targetTraces.lastOrNull { it.action == PacketTraceAction.TRANSMITTED }
+                    ?: targetTraces.lastOrNull {
+                        it.action == PacketTraceAction.FORWARDED || it.action == PacketTraceAction.FLOODED
+                    }
                 val outboundNotes = targetTraces.map {
                     "${it.action.name} (${it.interfaceName?.shortName ?: "-"}): ${it.summary}"
                 }
@@ -132,6 +140,14 @@ class SimulationModeController(
                 )
 
                 val allOsi = listOf(l1Detail) + nextEvent.frame.toOsiDetails()
+                val outFrame = outboundTrace?.frame
+                val mutations = if (outFrame != null) {
+                    com.mobiletracer.engine.packet.WirePacketCodec.diffFrames(nextEvent.frame, outFrame)
+                } else {
+                    emptyList()
+                }
+                val stages = buildPipelineStages(nextEvent, targetTraces, mutations)
+
                 val hop = SimulationPacketHop(
                     hopId = hopCounter.incrementAndGet(),
                     timestampMs = engine.currentTimeMs,
@@ -146,7 +162,10 @@ class SimulationModeController(
                     dropReason = droppedTrace?.summary,
                     frame = nextEvent.frame,
                     inboundOsiDetails = allOsi,
-                    outboundActions = outboundNotes
+                    outboundActions = outboundNotes,
+                    outboundFrame = outFrame,
+                    mutations = mutations,
+                    pipelineStages = stages
                 )
                 capturedHops.add(hop)
 
@@ -158,6 +177,62 @@ class SimulationModeController(
             }
         }
         return null
+    }
+
+    private fun buildPipelineStages(
+        delivery: SimEvent.FrameDelivery,
+        targetTraces: List<PacketTraceRecord>,
+        mutations: List<com.mobiletracer.engine.packet.PacketFieldMutation>
+    ): List<com.mobiletracer.engine.packet.DevicePipelineStage> {
+        val stages = mutableListOf<com.mobiletracer.engine.packet.DevicePipelineStage>()
+        var idx = 1
+        stages.add(
+            com.mobiletracer.engine.packet.DevicePipelineStage(
+                stageNumber = idx++,
+                stageName = "Physical Frame Arrival",
+                layer = OsiLayer.LAYER_1_PHYSICAL,
+                outcome = "PASS",
+                detail = "Arrived on ${delivery.targetDeviceId.value}:${delivery.ingressInterface.canonical} (${delivery.frame.wireSizeBytes} bytes, FCS=${if (delivery.frame.fcsValid) "OK" else "BAD"})"
+            )
+        )
+        for (tr in targetTraces) {
+            val outcome = when (tr.action) {
+                PacketTraceAction.DROPPED -> "DROP"
+                PacketTraceAction.DELIVERED_LOCAL -> "DELIVER"
+                PacketTraceAction.TRANSMITTED, PacketTraceAction.FORWARDED, PacketTraceAction.FLOODED ->
+                    if (mutations.isNotEmpty()) "MODIFY" else "PASS"
+                PacketTraceAction.RECEIVED -> "PASS"
+            }
+            val stageTitle = when (tr.action) {
+                PacketTraceAction.RECEIVED -> "Ingress Inspection (${tr.interfaceName?.shortName ?: "-"})"
+                PacketTraceAction.FORWARDED -> "Forwarding Decision (${tr.interfaceName?.shortName ?: "-"})"
+                PacketTraceAction.FLOODED -> "VLAN Broadcast / Unknown Unicast Flood"
+                PacketTraceAction.TRANSMITTED -> "Egress Serialization (${tr.interfaceName?.shortName ?: "-"})"
+                PacketTraceAction.DELIVERED_LOCAL -> "Local Stack Delivery"
+                PacketTraceAction.DROPPED -> "Packet Dropped"
+            }
+            stages.add(
+                com.mobiletracer.engine.packet.DevicePipelineStage(
+                    stageNumber = idx++,
+                    stageName = stageTitle,
+                    layer = tr.layer,
+                    outcome = outcome,
+                    detail = tr.summary
+                )
+            )
+        }
+        for (m in mutations) {
+            stages.add(
+                com.mobiletracer.engine.packet.DevicePipelineStage(
+                    stageNumber = idx++,
+                    stageName = "Header Mutation: ${m.field}",
+                    layer = if (m.layer.contains("Layer 2")) OsiLayer.LAYER_2_DATA_LINK else OsiLayer.LAYER_3_NETWORK,
+                    outcome = "MODIFY",
+                    detail = "${m.beforeValue} → ${m.afterValue} (${m.explanation})"
+                )
+            )
+        }
+        return stages
     }
 
     /**

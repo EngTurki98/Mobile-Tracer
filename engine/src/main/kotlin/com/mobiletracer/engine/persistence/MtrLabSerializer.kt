@@ -27,16 +27,37 @@ import java.util.zip.GZIPOutputStream
  * Serializable Mobile Tracer (`.mtr`) lab document schema.
  */
 @Serializable
+data class MtrCanvasZone(
+    val id: String,
+    val label: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val colorHex: Long = 0xFF1D4ED8L
+)
+
+@Serializable
+data class MtrCanvasNote(
+    val id: String,
+    val text: String,
+    val x: Float,
+    val y: Float
+)
+
+@Serializable
 data class MtrLabDocument(
     val formatVersion: Int = CURRENT_FORMAT_VERSION,
     val labName: String,
     val description: String = "",
     val savedAtEpochMs: Long = 0L,
     val devices: List<MtrDeviceSnapshot>,
-    val links: List<MtrLinkSnapshot>
+    val links: List<MtrLinkSnapshot>,
+    val zones: List<MtrCanvasZone> = emptyList(),
+    val notes: List<MtrCanvasNote> = emptyList()
 ) {
     companion object {
-        const val CURRENT_FORMAT_VERSION = 1
+        const val CURRENT_FORMAT_VERSION = 2
     }
 }
 
@@ -54,6 +75,7 @@ data class MtrDeviceSnapshot(
     val id: String,
     val hostname: String,
     val deviceType: DeviceType,
+    val hardwareModel: com.mobiletracer.engine.model.CiscoHardwareModel? = null,
     val canvasX: Float,
     val canvasY: Float,
     val poweredOn: Boolean = true,
@@ -107,7 +129,9 @@ object MtrLabSerializer {
         engine: SimulationEngine,
         labName: String,
         description: String = "",
-        savedAtEpochMs: Long = System.currentTimeMillis()
+        savedAtEpochMs: Long = System.currentTimeMillis(),
+        zones: List<MtrCanvasZone> = emptyList(),
+        notes: List<MtrCanvasNote> = emptyList()
     ): MtrLabDocument {
         val deviceSnapshots = engine.topology.devices.values.map { device ->
             when (device) {
@@ -152,6 +176,7 @@ object MtrLabSerializer {
                     id = device.id.value,
                     hostname = device.hostname,
                     deviceType = device.deviceType,
+                    hardwareModel = com.mobiletracer.engine.model.CiscoHardwareModel.AIRONET_2800,
                     canvasX = device.canvasX,
                     canvasY = device.canvasY,
                     poweredOn = device.poweredOn,
@@ -162,6 +187,7 @@ object MtrLabSerializer {
                     id = device.id.value,
                     hostname = device.hostname,
                     deviceType = device.deviceType,
+                    hardwareModel = com.mobiletracer.engine.model.CiscoHardwareModel.WLC_3504,
                     canvasX = device.canvasX,
                     canvasY = device.canvasY,
                     poweredOn = device.poweredOn,
@@ -173,6 +199,7 @@ object MtrLabSerializer {
                     id = device.id.value,
                     hostname = device.hostname,
                     deviceType = device.deviceType,
+                    hardwareModel = device.hardwareModel,
                     canvasX = device.canvasX,
                     canvasY = device.canvasY,
                     poweredOn = device.poweredOn,
@@ -211,7 +238,9 @@ object MtrLabSerializer {
             description = description,
             savedAtEpochMs = savedAtEpochMs,
             devices = deviceSnapshots,
-            links = linkSnapshots
+            links = linkSnapshots,
+            zones = zones,
+            notes = notes
         )
     }
 
@@ -258,8 +287,18 @@ object MtrLabSerializer {
         // Step 1: Instantiate all devices and replay IOS configs before wiring links
         for (snap in document.devices) {
             val deviceId = DeviceId(snap.id)
+            val model = snap.hardwareModel ?: com.mobiletracer.engine.model.CiscoHardwareModel.defaultFor(snap.deviceType)
             val device = when (snap.deviceType) {
                 DeviceType.ROUTER -> RouterDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    gigabitPorts = if (model == com.mobiletracer.engine.model.CiscoHardwareModel.ISR_4321) 2 else 3,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY,
+                    hardwareModelOverride = model
+                )
+                DeviceType.FIREWALL -> com.mobiletracer.engine.device.FirewallDevice(
                     id = deviceId,
                     hostname = snap.hostname,
                     macGenerator = macGenerator,
@@ -271,14 +310,16 @@ object MtrLabSerializer {
                     hostname = snap.hostname,
                     macGenerator = macGenerator,
                     canvasX = snap.canvasX,
-                    canvasY = snap.canvasY
+                    canvasY = snap.canvasY,
+                    hardwareModel = model
                 )
                 DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(
                     id = deviceId,
                     hostname = snap.hostname,
                     macGenerator = macGenerator,
                     canvasX = snap.canvasX,
-                    canvasY = snap.canvasY
+                    canvasY = snap.canvasY,
+                    hardwareModel = model
                 )
                 DeviceType.PC, DeviceType.LAPTOP -> PcDevice(
                     id = deviceId,

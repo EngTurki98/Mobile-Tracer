@@ -76,6 +76,8 @@ private const val GRID_STEP_WORLD = 40f
 fun TopologyCanvas(
     devices: List<DeviceNodeUi>,
     links: List<LinkUi>,
+    zones: List<com.mobiletracer.engine.persistence.MtrCanvasZone> = emptyList(),
+    notes: List<com.mobiletracer.engine.persistence.MtrCanvasNote> = emptyList(),
     selectedDeviceId: DeviceId?,
     activeTool: WorkspaceTool,
     cableDraft: CableDraftState,
@@ -271,6 +273,64 @@ fun TopologyCanvas(
             }
 
             drawWorldGrid(scale = scale, pan = panOffset, gridColor = gridColor)
+
+            // Draw logical network zones / areas behind cables & devices
+            for (zone in zones) {
+                val topLeft = worldToScreen(Offset(zone.x, zone.y), scale, panOffset)
+                val sizePx = Size(zone.width * scale, zone.height * scale)
+                val resolvedColor = Color(zone.colorHex)
+                drawRoundRect(
+                    color = resolvedColor.copy(alpha = if (darkMode) 0.14f else 0.10f),
+                    topLeft = topLeft,
+                    size = sizePx,
+                    cornerRadius = CornerRadius(14f * scale, 14f * scale)
+                )
+                drawRoundRect(
+                    color = resolvedColor.copy(alpha = 0.65f),
+                    topLeft = topLeft,
+                    size = sizePx,
+                    cornerRadius = CornerRadius(14f * scale, 14f * scale),
+                    style = Stroke(width = 1.6f * scale, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f))
+                )
+                val zLayout = textMeasurer.measure(
+                    text = zone.label.uppercase(),
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = (10f * scale.coerceIn(0.75f, 1.3f)).sp,
+                        color = resolvedColor
+                    )
+                )
+                drawText(zLayout, topLeft = Offset(topLeft.x + 10f * scale, topLeft.y + 6f * scale))
+            }
+
+            // Draw sticky engineering notes/annotations
+            for (note in notes) {
+                val pos = worldToScreen(Offset(note.x, note.y), scale, panOffset)
+                val nLayout = textMeasurer.measure(
+                    text = note.text,
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = (10f * scale.coerceIn(0.75f, 1.25f)).sp,
+                        color = Color(0xFFFEF3C7)
+                    )
+                )
+                val pad = 7f * scale
+                drawRoundRect(
+                    color = Color(0xDD451A03),
+                    topLeft = pos,
+                    size = Size(nLayout.size.width + pad * 2, nLayout.size.height + pad * 2),
+                    cornerRadius = CornerRadius(8f * scale, 8f * scale)
+                )
+                drawRoundRect(
+                    color = Color(0xFFF59E0B),
+                    topLeft = pos,
+                    size = Size(nLayout.size.width + pad * 2, nLayout.size.height + pad * 2),
+                    cornerRadius = CornerRadius(8f * scale, 8f * scale),
+                    style = Stroke(width = 1.2f)
+                )
+                drawText(nLayout, topLeft = Offset(pos.x + pad, pos.y + pad))
+            }
 
             val deviceById = devices.associateBy { it.id }
 
@@ -581,6 +641,7 @@ private fun DrawScope.drawDeviceNode(
 
     when (device.deviceType) {
         DeviceType.ROUTER -> drawRouterIcon(center, radius, alpha)
+        DeviceType.FIREWALL -> drawFirewallIcon(center, radius, alpha)
         DeviceType.SWITCH_L3 -> drawMultilayerSwitchIcon(center, radius, alpha)
         DeviceType.SWITCH_L2 -> drawSwitchIcon(center, radius, alpha)
         DeviceType.SERVER -> drawServerIcon(center, radius, alpha, device.poweredOn)
@@ -684,6 +745,37 @@ private fun DrawScope.drawSwitchIcon(center: Offset, r: Float, alpha: Float) {
     // Bottom left-pointing arrow
     drawLine(arrowColor, Offset(center.x + span, yBot), Offset(center.x - span, yBot), strokeWidth = sw, cap = StrokeCap.Round)
     drawLine(arrowColor, Offset(center.x - span, yBot), Offset(center.x - span + r * 0.18f, yBot + r * 0.13f), strokeWidth = sw, cap = StrokeCap.Round)
+}
+
+private fun DrawScope.drawFirewallIcon(center: Offset, r: Float, alpha: Float) {
+    // Classic Cisco ASA Firewall brick-wall emblem with ember accent
+    val w = r * 2.05f
+    val h = r * 1.48f
+    val topLeft = Offset(center.x - w / 2f, center.y - h / 2f)
+    drawRoundRect(
+        color = Color(0xFFB91C1C).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.22f, r * 0.22f)
+    )
+    drawRoundRect(
+        color = Color(0xFFFCA5A5).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.22f, r * 0.22f),
+        style = Stroke(width = r * 0.08f)
+    )
+    val mortar = Color(0xFFFEF2F2).copy(alpha = alpha * 0.85f)
+    val sw = (r * 0.07f).coerceAtLeast(1.6f)
+    val row1Y = topLeft.y + h * 0.34f
+    val row2Y = topLeft.y + h * 0.67f
+    drawLine(mortar, Offset(topLeft.x + r * 0.14f, row1Y), Offset(topLeft.x + w - r * 0.14f, row1Y), strokeWidth = sw)
+    drawLine(mortar, Offset(topLeft.x + r * 0.14f, row2Y), Offset(topLeft.x + w - r * 0.14f, row2Y), strokeWidth = sw)
+    // Staggered brick joints
+    drawLine(mortar, Offset(center.x, topLeft.y + r * 0.10f), Offset(center.x, row1Y), strokeWidth = sw)
+    drawLine(mortar, Offset(center.x - w * 0.22f, row1Y), Offset(center.x - w * 0.22f, row2Y), strokeWidth = sw)
+    drawLine(mortar, Offset(center.x + w * 0.22f, row1Y), Offset(center.x + w * 0.22f, row2Y), strokeWidth = sw)
+    drawLine(mortar, Offset(center.x, row2Y), Offset(center.x, topLeft.y + h - r * 0.10f), strokeWidth = sw)
 }
 
 private fun DrawScope.drawMultilayerSwitchIcon(center: Offset, r: Float, alpha: Float) {

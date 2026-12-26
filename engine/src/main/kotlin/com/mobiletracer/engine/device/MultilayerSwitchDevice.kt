@@ -50,7 +50,8 @@ class MultilayerSwitchDevice(
     gigabitEthernetPorts: Int = 2,
     macGenerator: MacAddressGenerator = MacAddressGenerator(oui = 0x001D_A1L),
     canvasX: Float = 0f,
-    canvasY: Float = 0f
+    canvasY: Float = 0f,
+    hardwareModel: com.mobiletracer.engine.model.CiscoHardwareModel = com.mobiletracer.engine.model.CiscoHardwareModel.CATALYST_3650
 ) : SwitchDevice(
     id = id,
     hostname = hostname,
@@ -59,7 +60,8 @@ class MultilayerSwitchDevice(
     gigabitEthernetPorts = gigabitEthernetPorts,
     macGenerator = macGenerator,
     canvasX = canvasX,
-    canvasY = canvasY
+    canvasY = canvasY,
+    hardwareModel = hardwareModel
 ) {
     private val ipIdCounter = AtomicInteger(1)
     private val pingIdCounter = AtomicInteger(800)

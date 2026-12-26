@@ -81,7 +81,8 @@ abstract class CiscoIosDevice(
     deviceType: DeviceType,
     val defaultHostname: String,
     val defaultInterfaceAdminState: AdminState,
-    val iosVersion: String = "15.2(4)M7",
+    val hardwareModel: com.mobiletracer.engine.model.CiscoHardwareModel = com.mobiletracer.engine.model.CiscoHardwareModel.defaultFor(deviceType),
+    val iosVersion: String = hardwareModel.iosVersion,
     canvasX: Float = 0f,
     canvasY: Float = 0f
 ) : NetworkDevice(
@@ -91,13 +92,42 @@ abstract class CiscoIosDevice(
     canvasX = canvasX,
     canvasY = canvasY
 ) {
+    val syslogEntries: MutableList<com.mobiletracer.engine.model.DeviceSyslogEntry> = mutableListOf()
+
+    fun logSyslog(
+        facility: String,
+        severity: Int,
+        mnemonic: String,
+        message: String,
+        category: com.mobiletracer.engine.model.NetworkEventCategory = com.mobiletracer.engine.model.NetworkEventCategory.SYSTEM,
+        interfaceName: InterfaceName? = null
+    ) {
+        val nowMs = engine?.currentTimeMs ?: 0L
+        val entry = com.mobiletracer.engine.model.DeviceSyslogEntry(nowMs, facility, severity, mnemonic, message)
+        if (syslogEntries.size >= 200) syslogEntries.removeAt(0)
+        syslogEntries.add(entry)
+        val sevLabel = when {
+            severity <= 3 -> "ERROR"
+            severity == 4 -> "WARN"
+            else -> "INFO"
+        }
+        engine?.recordEvent(
+            deviceId = id,
+            category = category,
+            title = "%$facility-$severity-$mnemonic",
+            detail = message,
+            interfaceName = interfaceName,
+            severity = sevLabel
+        )
+    }
+
     var enableSecret: String? = null
     var enablePassword: String? = null
     var servicePasswordEncryption: Boolean = false
     var ipDomainLookup: Boolean = true
     var domainName: String? = null
     var bannerMotd: String? = null
-    var ipRoutingEnabled: Boolean = deviceType == DeviceType.ROUTER
+    var ipRoutingEnabled: Boolean = deviceType == DeviceType.ROUTER || deviceType == DeviceType.FIREWALL
     var ipv6UnicastRouting: Boolean = false
     var rsaKeyModulusBits: Int? = null
 
@@ -478,6 +508,9 @@ abstract class CiscoIosDevice(
                 appendLine(" no ip address")
             }
             appendDeviceSpecificInterfaceConfig(this, iface)
+            if (iface.mtuBytes != 1500) {
+                appendLine(" mtu ${iface.mtuBytes}")
+            }
             if (iface.configuredSpeed != LinkSpeed.AUTO) {
                 appendLine(" speed ${iface.configuredSpeed.label}")
             }
@@ -627,7 +660,7 @@ abstract class CiscoIosDevice(
                 DuplexMode.HALF -> "Half-duplex"
                 DuplexMode.AUTO -> "Auto-duplex"
             }
-            appendLine("  MTU 1500 bytes, BW ${iface.operationalSpeed.mbps * 1000} Kbit/sec, DLY 100 usec")
+            appendLine("  MTU ${iface.mtuBytes} bytes, BW ${iface.operationalSpeed.mbps * 1000} Kbit/sec, DLY 100 usec")
             appendLine("  $duplexLabel, ${iface.operationalSpeed.mbps}Mb/s, media type is 10/100/1000BaseTX")
             appendLine("     ${iface.counters.rxFrames} packets input, ${iface.counters.rxBytes} bytes")
             appendLine("     ${iface.counters.rxDrops} input drops, ${iface.counters.crcErrors} CRC")
@@ -635,6 +668,71 @@ abstract class CiscoIosDevice(
             appendLine("     ${iface.counters.txDrops} output drops")
         }
     }
+
+    fun formatShowInterfacesStatus(): String = buildString {
+        appendLine("Port      Name               Status       Vlan       Duplex  Speed Type")
+        for (iface in _interfaces.values.sortedBy { it.name }) {
+            if (iface.name.type == com.mobiletracer.engine.model.InterfaceType.VLAN ||
+                iface.name.type == com.mobiletracer.engine.model.InterfaceType.LOOPBACK
+            ) continue
+            val status = when {
+                iface.isErrDisabled -> "err-disabled"
+                iface.adminState == AdminState.ADMIN_DOWN -> "disabled"
+                iface.isUpUp -> "connected"
+                else -> "notconnect"
+            }
+            val vlanCol = when {
+                !iface.isSwitchport -> "routed"
+                iface.operationalTrunk -> "trunk"
+                else -> iface.accessVlan.value.toString()
+            }
+            val duplex = when {
+                !iface.isUpUp -> "auto"
+                iface.operationalDuplex == DuplexMode.FULL -> "a-full"
+                iface.operationalDuplex == DuplexMode.HALF -> "a-half"
+                else -> "auto"
+            }
+            val speed = if (!iface.isUpUp) "auto" else "a-${iface.operationalSpeed.mbps}"
+            val mediaType = when (iface.name.type) {
+                com.mobiletracer.engine.model.InterfaceType.TEN_GIGABIT_ETHERNET -> "10GBase-SR"
+                com.mobiletracer.engine.model.InterfaceType.GIGABIT_ETHERNET -> "10/100/1000BaseTX"
+                com.mobiletracer.engine.model.InterfaceType.SERIAL -> "Serial WAN"
+                else -> "10/100BaseTX"
+            }
+            val desc = iface.description.take(18)
+            appendLine(
+                "${iface.name.shortName.padEnd(9)} ${desc.padEnd(18)} ${status.padEnd(12)} ${vlanCol.padEnd(10)} ${duplex.padEnd(7)} ${speed.padEnd(6)} $mediaType"
+            )
+        }
+    }.trimEnd()
+
+    fun formatShowLogging(): String = buildString {
+        appendLine("Syslog logging: enabled (${syslogEntries.size} messages logged in local buffer)")
+        appendLine("    Console logging: level debugging")
+        appendLine("    Buffer logging: level debugging, ${syslogEntries.size} messages logged")
+        appendLine()
+        appendLine("Log Buffer (${syslogEntries.size} entries):")
+        if (syslogEntries.isEmpty()) {
+            appendLine("  (no syslog events recorded yet)")
+        } else {
+            for (entry in syslogEntries) {
+                appendLine(entry.formatCiscoLine())
+            }
+        }
+    }.trimEnd()
+
+    fun formatShowInventory(): String = buildString {
+        val serial = "MTX${id.value.hashCode().toUInt().toString(16).uppercase().padStart(8, '0')}"
+        appendLine("NAME: \"${hardwareModel.displayName}\", DESCR: \"Cisco ${hardwareModel.displayName} (${hardwareModel.osFamily})\"")
+        appendLine("PID: ${hardwareModel.pid.padEnd(20)}, VID: V01  , SN: $serial")
+        for (slot in hardwareSlots.values.sortedBy { it.slotIndex }) {
+            if (slot.installedModule != com.mobiletracer.engine.physical.HardwareModuleType.EMPTY) {
+                appendLine()
+                appendLine("NAME: \"${slot.label}\", DESCR: \"${slot.installedModule.description}\"")
+                appendLine("PID: ${slot.installedModule.code.padEnd(20)}, VID: V01  , SN: MOD${slot.slotIndex}$serial")
+            }
+        }
+    }.trimEnd()
 
     fun formatVlanBrief(): String = buildString {
         appendLine("VLAN Name                             Status    Ports")
@@ -652,11 +750,12 @@ abstract class CiscoIosDevice(
     }
 
     fun formatShowVersion(): String = buildString {
-        appendLine("Cisco IOS Software, Mobile Tracer Virtual Platform (${deviceType.modelNumber}), Version $iosVersion")
-        appendLine("Technical Support: Mobile Tracer Offline Network Simulator")
-        appendLine("ROM: Bootstrap Program, Version 15.0(1r)M")
+        appendLine("Cisco ${hardwareModel.osFamily} Software, ${hardwareModel.displayName} (${hardwareModel.softwareImage}), Version $iosVersion")
+        appendLine("Technical Support: Mobile Tracer Offline Cisco Simulator")
+        appendLine("ROM: Bootstrap Program, Version 17.1(1r)")
         appendLine("$hostname uptime is ${(engine?.currentTimeMs ?: 0L) / 1000L} seconds")
-        appendLine("Hardware: ${deviceType.modelNumber} (${_interfaces.size} interfaces)")
+        appendLine("cisco ${hardwareModel.pid} processor with ${_interfaces.size} physical/logical interfaces.")
+        appendLine("Capabilities: L3Routing=${hardwareModel.supportsIpRouting}, DynamicRouting=${hardwareModel.supportsDynamicRouting}, Switchports=${hardwareModel.supportsSwitchports}, StatefulFW=${hardwareModel.supportsStatefulFirewall}")
         appendLine("Configuration register is 0x2102")
     }
 

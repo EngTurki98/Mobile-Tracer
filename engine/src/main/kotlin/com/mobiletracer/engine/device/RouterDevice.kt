@@ -101,14 +101,17 @@ open class RouterDevice(
     gigabitPorts: Int = 3,
     macGenerator: MacAddressGenerator = MacAddressGenerator(oui = 0x001B_D5L),
     canvasX: Float = 0f,
-    canvasY: Float = 0f
+    canvasY: Float = 0f,
+    deviceTypeOverride: DeviceType = DeviceType.ROUTER,
+    hardwareModelOverride: com.mobiletracer.engine.model.CiscoHardwareModel = com.mobiletracer.engine.model.CiscoHardwareModel.defaultFor(deviceTypeOverride)
 ) : CiscoIosDevice(
     id = id,
     hostname = hostname,
-    deviceType = DeviceType.ROUTER,
-    defaultHostname = "Router",
+    deviceType = deviceTypeOverride,
+    defaultHostname = if (deviceTypeOverride == DeviceType.FIREWALL) "ciscoasa" else "Router",
     defaultInterfaceAdminState = AdminState.ADMIN_DOWN,
-    iosVersion = "15.7(3)M2",
+    hardwareModel = hardwareModelOverride,
+    iosVersion = hardwareModelOverride.iosVersion,
     canvasX = canvasX,
     canvasY = canvasY
 ) {
@@ -231,10 +234,15 @@ open class RouterDevice(
 
     init {
         for (port in 0 until gigabitPorts) {
+            val ifName = if (hardwareModel == com.mobiletracer.engine.model.CiscoHardwareModel.ISR_4321) {
+                InterfaceName(InterfaceType.GIGABIT_ETHERNET, "0/0/$port")
+            } else {
+                InterfaceName.gigabitEthernet(0, port)
+            }
             registerInterface(
                 NetworkInterface(
                     deviceId = id,
-                    name = InterfaceName.gigabitEthernet(0, port),
+                    name = ifName,
                     macAddress = macGenerator.next(),
                     maxSpeed = LinkSpeed.MBPS_1000,
                     mediaRole = MediaRole.MDI,
@@ -1245,6 +1253,12 @@ open class RouterDevice(
             return
         }
 
+        // 6.5. Stateful Firewall zone/session inspection hook (used by Cisco ASA 5506-X)
+        if (!evaluateFirewallPolicy(ingress, egress, decremented, engine)) {
+            ingress.counters.rxDrops++
+            return
+        }
+
         // 7. Inside -> Outside NAT/PAT translation
         val outboundPacket = if (natEngine.roleOf(ingress.name) == NatRole.INSIDE &&
             natEngine.roleOf(egress.name) == NatRole.OUTSIDE
@@ -1254,9 +1268,35 @@ open class RouterDevice(
             decremented
         }
 
+        // 7.5. Interface MTU enforcement (drops oversized packets and sends ICMP Fragmentation Needed code 4)
+        if (outboundPacket.sizeBytes > egress.mtuBytes) {
+            egress.counters.txDrops++
+            logSyslog(
+                "IP", 4, "MTU_EXCEEDED",
+                "Dropped ${outboundPacket.sizeBytes}B packet on ${egress.name.shortName} (MTU ${egress.mtuBytes}B)",
+                com.mobiletracer.engine.model.NetworkEventCategory.ROUTING, egress.name
+            )
+            engine.recordTrace(
+                deviceId = id,
+                interfaceName = egress.name,
+                linkId = egress.connectedLinkId,
+                action = PacketTraceAction.DROPPED,
+                layer = OsiLayer.LAYER_3_NETWORK,
+                summary = "Dropped IPv4 packet (${outboundPacket.sizeBytes}B > ${egress.name.shortName} MTU ${egress.mtuBytes}B; sent ICMP Fragmentation Needed)",
+                frame = frame
+            )
+            sendIcmpError(engine, ingress, packet, IcmpType.DESTINATION_UNREACHABLE, code = 4)
+            return
+        }
+
         // 8. Outbound ACL check
         if (!aclEngine.permitOutbound(egress.name, outboundPacket)) {
             egress.counters.txDrops++
+            logSyslog(
+                "SEC", 6, "IPACCESSLOGDP",
+                "list ${aclEngine.outboundGroups[egress.name]} denied ${outboundPacket.payload.protocolTag} ${outboundPacket.srcIp} -> ${outboundPacket.dstIp} on ${egress.name.shortName}",
+                com.mobiletracer.engine.model.NetworkEventCategory.SECURITY, egress.name
+            )
             engine.recordTrace(
                 deviceId = id,
                 interfaceName = egress.name,
@@ -1281,6 +1321,13 @@ open class RouterDevice(
         )
         forwardOutResolvedEgress(engine, egress, nextHop, outboundPacket, vrf, frame)
     }
+
+    protected open fun evaluateFirewallPolicy(
+        ingress: NetworkInterface,
+        egress: NetworkInterface,
+        packet: Ipv4Packet,
+        engine: SimulationEngine
+    ): Boolean = true
 
     private fun forwardOutResolvedEgress(
         engine: SimulationEngine,
@@ -1320,10 +1367,16 @@ open class RouterDevice(
             nextHop
         }
 
-        // Case C: Outbound QoS MQC Policy (`service-policy output`)
+        // Case C: Outbound QoS MQC Policy (`service-policy output` — DSCP marking, policing, shaping delay, congestion tail-drop)
         val outQos = qosEngine.applyOutputPolicy(egress.name, finalPktBeforeQos, engine.currentTimeMs, aclEngine)
         if (outQos.packet == null) {
             egress.counters.txDrops++
+            val reason = if (outQos.droppedByCongestion) {
+                "Dropped by QoS shaping queue tail-drop (congestion in class '${outQos.matchedClassName}') on ${egress.name.shortName}"
+            } else {
+                "Dropped by outbound QoS policer (class '${outQos.matchedClassName}') on ${egress.name.shortName}"
+            }
+            logSyslog("QOS", 4, if (outQos.droppedByCongestion) "TAILDROP" else "POLICER_DROP", reason, com.mobiletracer.engine.model.NetworkEventCategory.QOS, egress.name)
             if (originalFrame != null) {
                 engine.recordTrace(
                     deviceId = id,
@@ -1331,21 +1384,31 @@ open class RouterDevice(
                     linkId = egress.connectedLinkId,
                     action = PacketTraceAction.DROPPED,
                     layer = OsiLayer.LAYER_3_NETWORK,
-                    summary = "Dropped by outbound QoS policer (class '${outQos.matchedClassName}') on ${egress.name.shortName}",
+                    summary = reason,
                     frame = originalFrame
                 )
             }
             return
         }
 
-        arpProcess.sendIpv4Packet(
-            engine = engine,
-            egressInterface = egress.name,
-            senderIp = egress.ipAddress!!.address,
-            senderMac = egress.macAddress,
-            nextHopIp = finalNextHop,
-            ipv4Packet = outQos.packet
-        )
+        val egressIp = egress.ipAddress?.address ?: return
+        if (outQos.queueDelayMs > 0L) {
+            val delayedPkt = outQos.packet
+            engine.scheduleTimer(id, "qos-shape-${engine.currentTimeMs}-${ipIdCounter.getAndIncrement()}", outQos.queueDelayMs) {
+                if (poweredOn && egress.isUpUp) {
+                    arpProcess.sendIpv4Packet(engine, egress.name, egressIp, egress.macAddress, finalNextHop, delayedPkt)
+                }
+            }
+        } else {
+            arpProcess.sendIpv4Packet(
+                engine = engine,
+                egressInterface = egress.name,
+                senderIp = egressIp,
+                senderMac = egress.macAddress,
+                nextHopIp = finalNextHop,
+                ipv4Packet = outQos.packet
+            )
+        }
     }
 
     private fun handleDhcpPacket(

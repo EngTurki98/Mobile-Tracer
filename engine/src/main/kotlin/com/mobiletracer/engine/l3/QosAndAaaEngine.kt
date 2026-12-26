@@ -47,12 +47,16 @@ data class QosPolicyClassEntry(
     var bandwidthKbps: Int? = null, // CBWFQ Guaranteed Bandwidth
     var policeBps: Long? = null, // Rate-limit policing (drops excess packets!)
     var shapeAverageBps: Long? = null,
+    var queueLimitPackets: Int = 16,
     var matchedPackets: Long = 0L,
     var matchedBytes: Long = 0L,
     var conformedPackets: Long = 0L,
     var exceededDroppedPackets: Long = 0L,
+    var shapedDelayedPackets: Long = 0L,
+    var tailDroppedPackets: Long = 0L,
     var currentWindowStartMs: Long = -1L,
-    var currentWindowBits: Long = 0L
+    var currentWindowBits: Long = 0L,
+    var shapeNextFreeAtMs: Long = 0L
 )
 
 data class QosPolicyMap(
@@ -64,9 +68,11 @@ data class QosPolicyMap(
 }
 
 data class QosEvalResult(
-    val packet: Ipv4Packet?, // null if dropped by `police`
+    val packet: Ipv4Packet?, // null if dropped by `police` or congestion tail-drop
     val matchedClassName: String?,
-    val droppedByPolice: Boolean = false
+    val droppedByPolice: Boolean = false,
+    val droppedByCongestion: Boolean = false,
+    val queueDelayMs: Long = 0L
 )
 
 /**
@@ -74,7 +80,9 @@ data class QosEvalResult(
  * - Classifies live IPv4 packets by ACL, DSCP, or protocol
  * - Rewrites real [Ipv4Packet.dscp] bits on the wire (`set ip dscp ef|af41|cs3|<0-63>`)
  * - Enforces token-window `police <bps>` dropping excess traffic
- * - Tracks per-class LLQ/CBWFQ/policer statistics for `show policy-map interface`
+ * - Simulates real `shape average <bps>` egress queuing latency & tail-drop under congestion,
+ *   while `priority <kbps>` LLQ traffic gets strict 0ms low-latency scheduling
+ * - Tracks per-class LLQ/CBWFQ/policer/shaper/tail-drop statistics for `show policy-map interface`
  */
 class QosEngine {
     val classMaps: MutableMap<String, QosClassMap> = linkedMapOf()
@@ -118,7 +126,7 @@ class QosEngine {
         matchedEntry.matchedPackets++
         matchedEntry.matchedBytes += packet.sizeBytes
 
-        // Enforce rate-limiting `police <bps>` over a 1-second sliding window
+        // 1. Enforce rate-limiting `police <bps>` over a 1-second sliding window
         val limitBps = matchedEntry.policeBps
         if (limitBps != null) {
             if (matchedEntry.currentWindowStartMs < 0L || (nowMs - matchedEntry.currentWindowStartMs) >= 1_000L) {
@@ -134,8 +142,33 @@ class QosEngine {
             matchedEntry.conformedPackets++
         }
 
+        // 2. Simulate real Traffic Shaping (`shape average <bps>`) queuing delay + tail-drop congestion
+        //    (LLQ strict `priority` classes bypass shaping backlog!)
+        var queueDelayMs = 0L
+        val shapeBps = matchedEntry.shapeAverageBps
+        if (shapeBps != null && shapeBps > 0L && matchedEntry.priorityKbps == null) {
+            val serializationMs = ((packet.sizeBytes.toLong() * 8_000L) / shapeBps).coerceAtLeast(1L)
+            val backlogMs = (matchedEntry.shapeNextFreeAtMs - nowMs).coerceAtLeast(0L)
+            val estQueuedPackets = (backlogMs / serializationMs).toInt()
+            if (estQueuedPackets >= matchedEntry.queueLimitPackets) {
+                matchedEntry.tailDroppedPackets++
+                return QosEvalResult(
+                    packet = null,
+                    matchedClassName = matchedEntry.className,
+                    droppedByCongestion = true
+                )
+            }
+            queueDelayMs = backlogMs
+            if (queueDelayMs > 0L) matchedEntry.shapedDelayedPackets++
+            matchedEntry.shapeNextFreeAtMs = maxOf(nowMs, matchedEntry.shapeNextFreeAtMs) + serializationMs
+        }
+
         val outPkt = matchedEntry.setDscp?.let { packet.copy(dscp = it) } ?: packet
-        return QosEvalResult(packet = outPkt, matchedClassName = matchedEntry.className)
+        return QosEvalResult(
+            packet = outPkt,
+            matchedClassName = matchedEntry.className,
+            queueDelayMs = queueDelayMs
+        )
     }
 
     fun formatShowPolicyMapInterface(iface: InterfaceName): String = buildString {
@@ -156,7 +189,9 @@ class QosEngine {
             c.policeBps?.let {
                 appendLine("      police: cir $it bps, conformed ${c.conformedPackets} packets, exceeded/dropped ${c.exceededDroppedPackets} packets")
             }
-            c.shapeAverageBps?.let { appendLine("      Traffic Shaping: average $it bps") }
+            c.shapeAverageBps?.let {
+                appendLine("      Traffic Shaping: average $it bps, delayed ${c.shapedDelayedPackets} pkts, tail-dropped ${c.tailDroppedPackets} pkts")
+            }
         }
     }
 

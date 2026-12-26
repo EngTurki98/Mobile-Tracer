@@ -13,15 +13,25 @@ import com.mobiletracer.app.storage.SavedLabInfo
 import com.mobiletracer.engine.cli.PcCommandPrompt
 import com.mobiletracer.engine.device.AccessPointDevice
 import com.mobiletracer.engine.device.CiscoIosDevice
+import com.mobiletracer.engine.device.FirewallDevice
+import com.mobiletracer.engine.device.MultilayerSwitchDevice
 import com.mobiletracer.engine.device.NetworkDevice
 import com.mobiletracer.engine.device.PcDevice
 import com.mobiletracer.engine.device.RouterDevice
 import com.mobiletracer.engine.device.ServerDevice
 import com.mobiletracer.engine.device.SwitchDevice
 import com.mobiletracer.engine.device.WlcDevice
+import com.mobiletracer.engine.diagnostics.AssistantMode
+import com.mobiletracer.engine.diagnostics.CiscoConfigGeneratorValidator
+import com.mobiletracer.engine.diagnostics.ConfigValidationReport
+import com.mobiletracer.engine.diagnostics.DiagnosticFinding
+import com.mobiletracer.engine.diagnostics.NetworkDiagnosticsEngine
+import com.mobiletracer.engine.diagnostics.NetworkEngineerAssistant
+import com.mobiletracer.engine.diagnostics.ProposedCliAction
 import com.mobiletracer.engine.labs.BuiltInLabCatalog
 import com.mobiletracer.engine.labs.LabGradeReport
 import com.mobiletracer.engine.labs.LabGradingEngine
+import com.mobiletracer.engine.model.CiscoHardwareModel
 import com.mobiletracer.engine.model.DeviceId
 import com.mobiletracer.engine.model.DeviceType
 import com.mobiletracer.engine.model.InterfaceName
@@ -29,12 +39,23 @@ import com.mobiletracer.engine.model.Ipv4Address
 import com.mobiletracer.engine.model.Ipv4InterfaceAddress
 import com.mobiletracer.engine.model.LinkId
 import com.mobiletracer.engine.model.MacAddressGenerator
+import com.mobiletracer.engine.model.NetworkEventCategory
+import com.mobiletracer.engine.model.NetworkEventRecord
 import com.mobiletracer.engine.model.SubnetMask
+import com.mobiletracer.engine.packet.DevicePipelineStage
+import com.mobiletracer.engine.packet.OsiLayer
+import com.mobiletracer.engine.packet.WirePacketCodec
+import com.mobiletracer.engine.persistence.MtrCanvasNote
+import com.mobiletracer.engine.persistence.MtrCanvasZone
 import com.mobiletracer.engine.persistence.MtrLabSerializer
+import com.mobiletracer.engine.physical.AdminState
 import com.mobiletracer.engine.physical.CableType
 import com.mobiletracer.engine.physical.PortLedState
+import com.mobiletracer.engine.sim.PacketTraceAction
+import com.mobiletracer.engine.sim.PacketTraceRecord
 import com.mobiletracer.engine.sim.SimMode
 import com.mobiletracer.engine.sim.SimulationEngine
+import com.mobiletracer.engine.sim.SimulationPacketHop
 import com.mobiletracer.engine.sim.SimulationSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +64,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+enum class AppNavTab(val label: String) {
+    TOPOLOGY("Topology"),
+    CLI("CLI"),
+    CAPTURE("Capture"),
+    ENGINEER("Engineer"),
+    PROJECTS("Projects")
+}
+
+data class AssistantChatEntry(
+    val id: Long,
+    val isUser: Boolean,
+    val text: String,
+    val toolsUsed: List<String> = emptyList(),
+    val proposedActions: List<ProposedCliAction> = emptyList(),
+    val hasBlueprint: Boolean = false
+)
 
 data class PortOptionUi(
     val name: InterfaceName,
@@ -72,7 +110,8 @@ data class DeviceNodeUi(
     val upPortCount: Int,
     val totalPortCount: Int,
     val ports: List<PortOptionUi>,
-    val hardwareSlots: List<HardwareSlotUi> = emptyList()
+    val hardwareSlots: List<HardwareSlotUi> = emptyList(),
+    val hardwareModelLabel: String = deviceType.modelNumber
 )
 
 data class LinkUi(
@@ -145,25 +184,31 @@ data class CableDraftState(
 )
 
 data class WorkspaceUiState(
+    val activeNavTab: AppNavTab = AppNavTab.TOPOLOGY,
     val labName: String = "Starter Campus LAN",
     val snapshot: SimulationSnapshot = SimulationSnapshot(mode = SimMode.REALTIME),
     val devices: List<DeviceNodeUi> = emptyList(),
     val links: List<LinkUi> = emptyList(),
+    val canvasZones: List<MtrCanvasZone> = emptyList(),
+    val canvasNotes: List<MtrCanvasNote> = emptyList(),
     val selectedDeviceId: DeviceId? = null,
     val selectedLinkForInspect: LinkUi? = null,
+    val propertiesDeviceId: DeviceId? = null,
     val fitTriggerVersion: Int = 0,
     val openSheetDeviceId: DeviceId? = null,
+    val openTerminalTabs: List<DeviceId> = emptyList(),
     val isTerminalExpanded: Boolean = false,
     val activeTool: WorkspaceTool = WorkspaceTool.SELECT_MOVE,
     val cableDraft: CableDraftState = CableDraftState(),
     val pduSourceDeviceId: DeviceId? = null,
     val isSimulationMode: Boolean = false,
     val isAutoPlayingSim: Boolean = false,
-    val simHops: List<com.mobiletracer.engine.sim.SimulationPacketHop> = emptyList(),
-    val activeSimHop: com.mobiletracer.engine.sim.SimulationPacketHop? = null,
+    val simSpeedMultiplier: Float = 1f,
+    val simHops: List<SimulationPacketHop> = emptyList(),
+    val activeSimHop: SimulationPacketHop? = null,
     val activeSimIndex: Int = -1,
     val visibleProtocols: Set<String> = com.mobiletracer.engine.sim.SimulationModeController.DEFAULT_PROTOCOLS,
-    val inspectedHop: com.mobiletracer.engine.sim.SimulationPacketHop? = null,
+    val inspectedHop: SimulationPacketHop? = null,
     val physicalRackDeviceId: DeviceId? = null,
     val hardwareSwapFeedback: String? = null,
     val showPortLabels: Boolean = true,
@@ -172,6 +217,12 @@ data class WorkspaceUiState(
     val iosTerminal: IosTerminalUiState? = null,
     val pcDesktop: PcDesktopUiState? = null,
     val wirelessPanel: WirelessPanelUiState? = null,
+    val capturedTraces: List<PacketTraceRecord> = emptyList(),
+    val networkEvents: List<NetworkEventRecord> = emptyList(),
+    val diagnosticFindings: List<DiagnosticFinding> = emptyList(),
+    val assistantMode: AssistantMode = AssistantMode.ADVISORY,
+    val assistantChat: List<AssistantChatEntry> = emptyList(),
+    val configValidationReport: ConfigValidationReport? = null,
     val savedLabs: List<SavedLabInfo> = emptyList(),
     val hasAutoSaveSnapshot: Boolean = false,
     val activeGuidedLabId: String? = null,
@@ -295,13 +346,19 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                     )
                 )
                 runCatching {
-                    val doc = MtrLabSerializer.captureFromEngine(engine, labName = _uiState.value.labName)
+                    val snapState = _uiState.value
+                    val doc = MtrLabSerializer.captureFromEngine(
+                        engine = engine,
+                        labName = snapState.labName,
+                        zones = snapState.canvasZones,
+                        notes = snapState.canvasNotes
+                    )
                     val b64 = Base64.encodeToString(MtrLabSerializer.encodeToMtrBytes(doc), Base64.NO_WRAP)
                     labProgressDao.saveAutoSnapshot(
                         AutoSaveSnapshotEntity(
                             slotId = "latest",
                             labId = lab.id,
-                            labName = _uiState.value.labName,
+                            labName = snapState.labName,
                             savedAtMs = now,
                             mtrBase64 = b64
                         )
@@ -329,7 +386,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                         newEngine = restored,
                         labName = snap.labName,
                         banner = "Restored auto-save snapshot '${snap.labName}'",
-                        guidedLabId = snap.labId
+                        guidedLabId = snap.labId,
+                        zones = doc.zones,
+                        notes = doc.notes
                     )
                 },
                 onFailure = { err ->
@@ -421,7 +480,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         newEngine: SimulationEngine,
         labName: String,
         banner: String?,
-        guidedLabId: String? = null
+        guidedLabId: String? = null,
+        zones: List<MtrCanvasZone> = emptyList(),
+        notes: List<MtrCanvasNote> = emptyList()
     ) {
         engine.stopRealtimeLoop()
         snapshotCollectorJob?.cancel()
@@ -443,10 +504,14 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 labName = labName,
                 activeGuidedLabId = guidedLabId,
                 activeLabGrade = null,
+                canvasZones = zones,
+                canvasNotes = notes,
                 selectedDeviceId = null,
                 selectedLinkForInspect = null,
+                propertiesDeviceId = null,
                 fitTriggerVersion = current.fitTriggerVersion + 1,
                 openSheetDeviceId = null,
+                openTerminalTabs = emptyList(),
                 isTerminalExpanded = false,
                 activeTool = WorkspaceTool.SELECT_MOVE,
                 cableDraft = CableDraftState(),
@@ -462,6 +527,10 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 iosTerminal = null,
                 pcDesktop = null,
                 wirelessPanel = null,
+                capturedTraces = engine.traceHistory.toList(),
+                networkEvents = engine.networkEvents.toList(),
+                diagnosticFindings = emptyList(),
+                configValidationReport = null,
                 statusBanner = banner
             )
         }
@@ -474,48 +543,56 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun selectNavTab(tab: AppNavTab) {
+        _uiState.update { it.copy(activeNavTab = tab) }
+        when (tab) {
+            AppNavTab.CLI -> {
+                val cur = _uiState.value
+                if (cur.openSheetDeviceId == null) {
+                    val target = cur.openTerminalTabs.firstOrNull()
+                        ?: cur.devices.firstOrNull {
+                            it.deviceType == DeviceType.ROUTER ||
+                                it.deviceType == DeviceType.SWITCH_L2 ||
+                                it.deviceType == DeviceType.SWITCH_L3 ||
+                                it.deviceType == DeviceType.FIREWALL
+                        }?.id
+                        ?: cur.devices.firstOrNull()?.id
+                    if (target != null) openDeviceConsole(target)
+                }
+            }
+            AppNavTab.CAPTURE -> refreshCaptureAndEvents()
+            AppNavTab.ENGINEER -> {
+                if (_uiState.value.diagnosticFindings.isEmpty()) {
+                    runNetworkDiagnostics()
+                }
+            }
+            else -> Unit
+        }
+    }
+
     fun addDevice(type: DeviceType, worldX: Float, worldY: Float) {
+        val defaultModel = when (type) {
+            DeviceType.ROUTER -> CiscoHardwareModel.ISR_4321
+            DeviceType.SWITCH_L2 -> CiscoHardwareModel.CATALYST_2960X
+            DeviceType.SWITCH_L3 -> CiscoHardwareModel.CATALYST_9300
+            DeviceType.FIREWALL -> CiscoHardwareModel.ASA_5506X
+            else -> null
+        }
+        if (defaultModel != null) {
+            addCiscoHardwareDevice(defaultModel, worldX, worldY)
+            return
+        }
         viewModelScope.launch(Dispatchers.Default) {
             engine.withEngineLock {
-                var targetX = snapCoordinate(worldX)
-                var targetY = snapCoordinate(worldY)
-                // Gently spiral outward if another device already occupies this spot so nodes never stack!
-                val offsets = listOf(
-                    0f to 0f, 120f to 0f, -120f to 0f, 0f to 120f, 0f to -120f,
-                    120f to 120f, -120f to 120f, 120f to -120f, -120f to -120f,
-                    240f to 0f, 0f to 240f
-                )
-                for ((dx, dy) in offsets) {
-                    val cx = snapCoordinate(worldX + dx)
-                    val cy = snapCoordinate(worldY + dy)
-                    val collides = engine.topology.devices.values.any { dev ->
-                        kotlin.math.hypot(dev.canvasX - cx, dev.canvasY - cy) < 76f
-                    }
-                    if (!collides) {
-                        targetX = cx
-                        targetY = cy
-                        break
-                    }
-                }
-
+                val (targetX, targetY) = findNonCollidingSpot(worldX, worldY)
                 val prefix = when (type) {
-                    DeviceType.ROUTER -> "R"
-                    DeviceType.SWITCH_L3 -> "MLS"
-                    DeviceType.SWITCH_L2 -> "SW"
                     DeviceType.SERVER -> "SRV"
                     DeviceType.ACCESS_POINT -> "AP"
                     DeviceType.WLC -> "WLC"
                     else -> "PC"
                 }
-                var idx = 1
-                while (engine.topology.getDevice(DeviceId("$prefix$idx")) != null) {
-                    idx++
-                }
-                val id = DeviceId("$prefix$idx")
+                val id = nextUniqueDeviceId(prefix)
                 val device: NetworkDevice = when (type) {
-                    DeviceType.ROUTER -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
-                    DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
-                    DeviceType.SWITCH_L2 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
                     DeviceType.SERVER -> ServerDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
                     DeviceType.ACCESS_POINT -> AccessPointDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
                     DeviceType.WLC -> WlcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
@@ -528,6 +605,169 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                         statusBanner = "Added ${type.displayName} ${id.value} — drag to position or tap Cable/CLI below"
                     )
                 }
+                publishTopologyState()
+            }
+        }
+    }
+
+    fun addCiscoHardwareDevice(model: CiscoHardwareModel, worldX: Float, worldY: Float) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val (targetX, targetY) = findNonCollidingSpot(worldX, worldY)
+                val prefix = when (model) {
+                    CiscoHardwareModel.ISR_2911, CiscoHardwareModel.ISR_4321 -> "R"
+                    CiscoHardwareModel.ASA_5506X -> "ASA"
+                    CiscoHardwareModel.CATALYST_9300, CiscoHardwareModel.CATALYST_9200L, CiscoHardwareModel.CATALYST_3650 -> "MLS"
+                    CiscoHardwareModel.CATALYST_2960, CiscoHardwareModel.CATALYST_2960X -> "SW"
+                    CiscoHardwareModel.WLC_3504 -> "WLC"
+                    CiscoHardwareModel.AIRONET_2800 -> "AP"
+                }
+                val id = nextUniqueDeviceId(prefix)
+                val device: NetworkDevice = when (model) {
+                    CiscoHardwareModel.ISR_2911 -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModelOverride = model)
+                    CiscoHardwareModel.ISR_4321 -> RouterDevice(id, hostname = id.value, gigabitPorts = 2, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModelOverride = model)
+                    CiscoHardwareModel.ASA_5506X -> FirewallDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    CiscoHardwareModel.CATALYST_2960 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModel = model)
+                    CiscoHardwareModel.CATALYST_2960X -> SwitchDevice(id, hostname = id.value, fastEthernetPorts = 12, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModel = model)
+                    CiscoHardwareModel.CATALYST_9200L -> MultilayerSwitchDevice(id, hostname = id.value, fastEthernetPorts = 12, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModel = model)
+                    CiscoHardwareModel.CATALYST_9300 -> MultilayerSwitchDevice(id, hostname = id.value, fastEthernetPorts = 12, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModel = model)
+                    CiscoHardwareModel.CATALYST_3650 -> MultilayerSwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY, hardwareModel = model)
+                    CiscoHardwareModel.WLC_3504 -> WlcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    CiscoHardwareModel.AIRONET_2800 -> AccessPointDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                }
+                engine.topology.addDevice(device)
+                engine.recordEvent(
+                    deviceId = id,
+                    category = NetworkEventCategory.SYSTEM,
+                    title = "Device Deployed",
+                    detail = "Deployed ${model.displayName} (${model.osFamily} ${model.iosVersion}) as ${id.value}"
+                )
+                _uiState.update {
+                    it.copy(
+                        selectedDeviceId = id,
+                        statusBanner = "Added ${model.displayName} (${id.value}) — ${model.osFamily} ${model.iosVersion}"
+                    )
+                }
+                publishTopologyState()
+            }
+        }
+    }
+
+    private fun nextUniqueDeviceId(prefix: String): DeviceId {
+        var idx = 1
+        while (engine.topology.getDevice(DeviceId("$prefix$idx")) != null) {
+            idx++
+        }
+        return DeviceId("$prefix$idx")
+    }
+
+    private fun findNonCollidingSpot(worldX: Float, worldY: Float): Pair<Float, Float> {
+        val offsets = listOf(
+            0f to 0f, 120f to 0f, -120f to 0f, 0f to 120f, 0f to -120f,
+            120f to 120f, -120f to 120f, 120f to -120f, -120f to -120f,
+            240f to 0f, 0f to 240f
+        )
+        for ((dx, dy) in offsets) {
+            val cx = snapCoordinate(worldX + dx)
+            val cy = snapCoordinate(worldY + dy)
+            val collides = engine.topology.devices.values.any { dev ->
+                kotlin.math.hypot(dev.canvasX - cx, dev.canvasY - cy) < 76f
+            }
+            if (!collides) return cx to cy
+        }
+        return snapCoordinate(worldX) to snapCoordinate(worldY)
+    }
+
+    fun addCanvasZone(label: String, worldX: Float, worldY: Float, colorHex: Long = 0xFF1D4ED8L) {
+        val clean = label.trim().ifEmpty { "Logical Zone" }
+        val zone = MtrCanvasZone(
+            id = "zone-${System.currentTimeMillis()}",
+            label = clean,
+            x = snapCoordinate(worldX - 160f),
+            y = snapCoordinate(worldY - 110f),
+            width = 320f,
+            height = 220f,
+            colorHex = colorHex
+        )
+        _uiState.update {
+            it.copy(
+                canvasZones = it.canvasZones + zone,
+                statusBanner = "Added logical zone '$clean'"
+            )
+        }
+    }
+
+    fun clearCanvasZones() {
+        _uiState.update { it.copy(canvasZones = emptyList(), statusBanner = "Cleared logical zones") }
+    }
+
+    fun addCanvasNote(text: String, worldX: Float, worldY: Float) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val note = MtrCanvasNote(
+            id = "note-${System.currentTimeMillis()}",
+            text = clean,
+            x = snapCoordinate(worldX - 80f),
+            y = snapCoordinate(worldY - 24f)
+        )
+        _uiState.update {
+            it.copy(
+                canvasNotes = it.canvasNotes + note,
+                statusBanner = "Pinned topology note"
+            )
+        }
+    }
+
+    fun clearCanvasNotes() {
+        _uiState.update { it.copy(canvasNotes = emptyList(), statusBanner = "Cleared topology notes") }
+    }
+
+    fun openDeviceProperties(deviceId: DeviceId) {
+        _uiState.update { it.copy(propertiesDeviceId = deviceId) }
+    }
+
+    fun closeDeviceProperties() {
+        _uiState.update { it.copy(propertiesDeviceId = null) }
+    }
+
+    fun renameDevice(deviceId: DeviceId, newName: String) {
+        val clean = newName.trim().replace(" ", "-")
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val device = engine.topology.getDevice(deviceId) ?: return@withEngineLock
+                device.hostname = clean
+                if (device is CiscoIosDevice) {
+                    refreshOpenTerminal(device)
+                } else if (device is PcDevice) {
+                    refreshOpenPcDesktop(device)
+                }
+                engine.recordEvent(
+                    deviceId = deviceId,
+                    category = NetworkEventCategory.SYSTEM,
+                    title = "Hostname Updated",
+                    detail = "Renamed ${deviceId.value} hostname to '$clean'"
+                )
+                _uiState.update { it.copy(statusBanner = "Renamed ${deviceId.value} to '$clean'") }
+                publishTopologyState()
+            }
+        }
+    }
+
+    fun toggleInterfaceAdmin(deviceId: DeviceId, ifaceName: InterfaceName) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val device = engine.topology.getDevice(deviceId) ?: return@withEngineLock
+                val iface = device.getInterface(ifaceName) ?: return@withEngineLock
+                val turningUp = iface.adminState == AdminState.ADMIN_DOWN
+                if (turningUp) device.noShutdownInterface(ifaceName) else device.shutdownInterface(ifaceName)
+                engine.recordEvent(
+                    deviceId = deviceId,
+                    category = NetworkEventCategory.LINK_STATE,
+                    title = if (turningUp) "Interface Enabled" else "Interface Shutdown",
+                    detail = "${ifaceName.shortName} set to ${if (turningUp) "no shutdown (UP)" else "shutdown (ADMIN DOWN)"}",
+                    interfaceName = ifaceName
+                )
                 publishTopologyState()
             }
         }
@@ -553,7 +793,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                     val clearSheet = state.openSheetDeviceId == deviceId
                     state.copy(
                         selectedDeviceId = if (clearSelection) null else state.selectedDeviceId,
+                        propertiesDeviceId = if (state.propertiesDeviceId == deviceId) null else state.propertiesDeviceId,
                         openSheetDeviceId = if (clearSheet) null else state.openSheetDeviceId,
+                        openTerminalTabs = state.openTerminalTabs.filterNot { it == deviceId },
                         iosTerminal = if (clearSheet) null else state.iosTerminal,
                         pcDesktop = if (clearSheet) null else state.pcDesktop,
                         statusBanner = "Removed device ${deviceId.value}"
@@ -820,15 +1062,17 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             is CiscoIosDevice -> {
                 val lines = iosScrollbacks.getOrPut(deviceId) {
                     mutableListOf(
-                        "Cisco IOS Software, ${device.deviceType.modelNumber}, Version ${device.iosVersion}",
+                        "Cisco ${device.hardwareModel.osFamily} Software, ${device.hardwareModel.displayName} (${device.hardwareModel.pid}), Version ${device.iosVersion}",
                         "Connected to ${device.hostname} console0. Press '?' for context-sensitive help.",
                         ""
                     )
                 }
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val tabs = if (deviceId in state.openTerminalTabs) state.openTerminalTabs else state.openTerminalTabs + deviceId
+                    state.copy(
                         selectedDeviceId = deviceId,
                         openSheetDeviceId = deviceId,
+                        openTerminalTabs = tabs,
                         pcDesktop = null,
                         wirelessPanel = null,
                         iosTerminal = IosTerminalUiState(
@@ -844,15 +1088,17 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             is PcDevice -> {
                 val lines = pcScrollbacks.getOrPut(deviceId) {
                     mutableListOf(
-                        "Mobile Tracer PC Command Prompt [Version 1.0]",
-                        "Type 'help' for commands (ipconfig, arp -a, ping, tracert).",
+                        "Mobile Tracer PC Command Prompt [Version 2.0]",
+                        "Type 'help' for commands (ipconfig, arp -a, ping, tracert, nslookup).",
                         ""
                     )
                 }
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val tabs = if (deviceId in state.openTerminalTabs) state.openTerminalTabs else state.openTerminalTabs + deviceId
+                    state.copy(
                         selectedDeviceId = deviceId,
                         openSheetDeviceId = deviceId,
+                        openTerminalTabs = tabs,
                         iosTerminal = null,
                         wirelessPanel = null,
                         pcDesktop = buildPcDesktopState(device, lines)
@@ -875,6 +1121,21 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+        }
+    }
+
+    fun closeTerminalTab(deviceId: DeviceId) {
+        val remaining = _uiState.value.openTerminalTabs.filterNot { it == deviceId }
+        if (_uiState.value.openSheetDeviceId == deviceId) {
+            val nextTab = remaining.lastOrNull()
+            _uiState.update { it.copy(openTerminalTabs = remaining) }
+            if (nextTab != null) {
+                openDeviceConsole(nextTab)
+            } else {
+                closeDeviceConsole()
+            }
+        } else {
+            _uiState.update { it.copy(openTerminalTabs = remaining) }
         }
     }
 
@@ -1368,12 +1629,18 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    // --- .mtr Lab Save / Load ---
+    // --- .mtr Lab Save / Load / Duplicate ---
 
     fun saveCurrentLab(labName: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val cleanName = labName.trim().ifEmpty { _uiState.value.labName }
-            val doc = MtrLabSerializer.captureFromEngine(engine, labName = cleanName)
+            val stateSnap = _uiState.value
+            val cleanName = labName.trim().ifEmpty { stateSnap.labName }
+            val doc = MtrLabSerializer.captureFromEngine(
+                engine = engine,
+                labName = cleanName,
+                zones = stateSnap.canvasZones,
+                notes = stateSnap.canvasNotes
+            )
             val bytes = MtrLabSerializer.encodeToMtrBytes(doc)
             val saved = storage.saveLab(cleanName, bytes)
             val all = storage.listSavedLabs()
@@ -1383,6 +1650,26 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                     savedLabs = all,
                     statusBanner = "Saved '${saved.fileName}' (${saved.sizeBytes} bytes)"
                 )
+            }
+        }
+    }
+
+    fun duplicateSavedLab(fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val bytes = storage.loadLab(fileName)
+                val baseName = fileName.removeSuffix(".mtr")
+                val copyName = "${baseName}_copy_${(System.currentTimeMillis() / 1000L) % 1000}"
+                val saved = storage.saveLab(copyName, bytes)
+                val all = storage.listSavedLabs()
+                _uiState.update {
+                    it.copy(
+                        savedLabs = all,
+                        statusBanner = "Duplicated '$fileName' -> '${saved.fileName}'"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = "Duplicate failed: ${err.message}") }
             }
         }
     }
@@ -1399,7 +1686,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                     attachNewEngine(
                         newEngine = restored,
                         labName = doc.labName,
-                        banner = "Loaded '${doc.labName}' (${doc.devices.size} devices, ${doc.links.size} links)"
+                        banner = "Loaded '${doc.labName}' (${doc.devices.size} devices, ${doc.links.size} links)",
+                        zones = doc.zones,
+                        notes = doc.notes
                     )
                 },
                 onFailure = { err ->
@@ -1418,7 +1707,13 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     fun exportCurrentLabToUri(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
-            val doc = MtrLabSerializer.captureFromEngine(engine, labName = _uiState.value.labName)
+            val stateSnap = _uiState.value
+            val doc = MtrLabSerializer.captureFromEngine(
+                engine = engine,
+                labName = stateSnap.labName,
+                zones = stateSnap.canvasZones,
+                notes = stateSnap.canvasNotes
+            )
             val ok = storage.exportToUri(uri, MtrLabSerializer.encodeToMtrBytes(doc))
             _uiState.update {
                 it.copy(statusBanner = if (ok) "Exported .mtr lab archive" else "Failed to export .mtr file")
@@ -1438,7 +1733,13 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 doc to MtrLabSerializer.restoreIntoEngine(doc, initialMode = SimMode.REALTIME)
             }.fold(
                 onSuccess = { (doc, restored) ->
-                    attachNewEngine(restored, doc.labName, "Imported '${doc.labName}'")
+                    attachNewEngine(
+                        newEngine = restored,
+                        labName = doc.labName,
+                        banner = "Imported '${doc.labName}'",
+                        zones = doc.zones,
+                        notes = doc.notes
+                    )
                 },
                 onFailure = { err ->
                     _uiState.update { it.copy(statusBanner = "Invalid .mtr file: ${err.message}") }
@@ -1463,7 +1764,17 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(statusBanner = null) }
     }
 
-    // --- Phase 5: Simulation Mode, PDU Inspector & Physical Rack View ---
+    // --- Phase 5 + v2: Simulation Mode, Speed, PDU Inspector & Physical Rack View ---
+
+    fun cycleSimulationSpeed() {
+        val next = when (_uiState.value.simSpeedMultiplier) {
+            0.5f -> 1f
+            1f -> 2f
+            2f -> 4f
+            else -> 0.5f
+        }
+        _uiState.update { it.copy(simSpeedMultiplier = next) }
+    }
 
     fun toggleSimulationMode() {
         viewModelScope.launch(Dispatchers.Default) {
@@ -1531,7 +1842,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update { it.copy(isAutoPlayingSim = false) }
                     break
                 }
-                kotlinx.coroutines.delay(850L)
+                val delayMs = (850L / _uiState.value.simSpeedMultiplier).toLong().coerceAtLeast(150L)
+                kotlinx.coroutines.delay(delayMs)
             }
         }
     }
@@ -1573,12 +1885,259 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun openPduInspector(hop: com.mobiletracer.engine.sim.SimulationPacketHop?) {
+    fun openPduInspector(hop: SimulationPacketHop?) {
         _uiState.update { it.copy(inspectedHop = hop) }
     }
 
     fun closePduInspector() {
         _uiState.update { it.copy(inspectedHop = null) }
+    }
+
+    // --- v2: Wireshark Live Packet Capture, PCAP Export & Chronological Event Timeline ---
+
+    fun refreshCaptureAndEvents() {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val traces = engine.traceHistory.takeLast(500)
+                val events = engine.networkEvents.takeLast(500)
+                _uiState.update { it.copy(capturedTraces = traces, networkEvents = events) }
+            }
+        }
+    }
+
+    fun clearCaptureAndEvents() {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                engine.clearTraceHistory()
+                engine.clearNetworkEvents()
+                _uiState.update {
+                    it.copy(
+                        capturedTraces = emptyList(),
+                        networkEvents = emptyList(),
+                        statusBanner = "Cleared live packet capture & event timeline"
+                    )
+                }
+            }
+        }
+    }
+
+    fun inspectTraceRecord(rec: PacketTraceRecord) {
+        val iface = rec.interfaceName ?: InterfaceName(com.mobiletracer.engine.model.InterfaceType.ETHERNET, "0")
+        val linkId = rec.linkId ?: LinkId("cap-${rec.traceId}")
+        val stageOutcome = when (rec.action) {
+            PacketTraceAction.DROPPED -> "DROP"
+            PacketTraceAction.DELIVERED_LOCAL -> "DELIVER"
+            else -> "PASS"
+        }
+        val hop = SimulationPacketHop(
+            hopId = rec.traceId,
+            timestampMs = rec.timestampMs,
+            sourceDeviceId = rec.deviceId,
+            sourceInterface = iface,
+            targetDeviceId = rec.deviceId,
+            targetInterface = iface,
+            linkId = linkId,
+            protocolTag = rec.protocolTag,
+            summary = rec.summary,
+            isDropped = rec.action == PacketTraceAction.DROPPED,
+            dropReason = if (rec.action == PacketTraceAction.DROPPED) rec.summary else null,
+            frame = rec.frame,
+            inboundOsiDetails = rec.frame.toOsiDetails(),
+            outboundActions = listOf("${rec.action.name} (${iface.shortName}): ${rec.summary}"),
+            outboundFrame = null,
+            mutations = emptyList(),
+            pipelineStages = listOf(
+                DevicePipelineStage(
+                    stageNumber = 1,
+                    stageName = "${rec.action.name} on ${rec.deviceId.value}:${iface.canonical}",
+                    layer = rec.layer,
+                    outcome = stageOutcome,
+                    detail = rec.summary
+                )
+            )
+        )
+        _uiState.update { it.copy(inspectedHop = hop) }
+    }
+
+    fun exportCaptureToPcapUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val frames = engine.withEngineLock {
+                engine.traceHistory.map { it.timestampMs to it.frame }
+            }
+            if (frames.isEmpty()) {
+                _uiState.update { it.copy(statusBanner = "No captured frames to export yet — send traffic first!") }
+                return@launch
+            }
+            val pcapBytes = WirePacketCodec.exportToPcap(frames)
+            val ok = storage.exportToUri(uri, pcapBytes)
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (ok) {
+                        "Exported ${frames.size} real frames (${pcapBytes.size} bytes) as libpcap .pcap"
+                    } else {
+                        "Failed to export .pcap capture file"
+                    }
+                )
+            }
+        }
+    }
+
+    // --- v2: Automated CCIE Diagnostics, AI Network Engineer & Model-Aware Config Validator ---
+
+    fun runNetworkDiagnostics() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val findings = engine.withEngineLock {
+                NetworkDiagnosticsEngine.runFullAudit(engine)
+            }
+            _uiState.update {
+                it.copy(
+                    diagnosticFindings = findings,
+                    statusBanner = if (findings.isEmpty()) {
+                        "Audit clean — 0 network faults detected across live topology."
+                    } else {
+                        "Audit complete — ${findings.size} live fault(s) identified with evidence."
+                    }
+                )
+            }
+        }
+    }
+
+    fun applyCliFixToDevice(deviceIdStr: String, commands: List<String>) {
+        if (commands.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val dev = engine.topology.getDevice(DeviceId(deviceIdStr)) as? CiscoIosDevice
+                    ?: return@withEngineLock
+                dev.cli.execute("enable")
+                for (cmd in commands) {
+                    dev.cli.execute(cmd)
+                }
+                engine.recordEvent(
+                    deviceId = dev.id,
+                    category = NetworkEventCategory.SYSTEM,
+                    title = "Remediation Applied",
+                    detail = "Applied approved remediation CLI (${commands.size} cmds) on ${dev.hostname}"
+                )
+                refreshOpenTerminal(dev)
+            }
+            publishTopologyState()
+            runNetworkDiagnostics()
+        }
+    }
+
+    fun setAssistantMode(mode: AssistantMode) {
+        _uiState.update { it.copy(assistantMode = mode) }
+    }
+
+    fun askNetworkEngineer(prompt: String) {
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return
+        val userEntry = AssistantChatEntry(
+            id = System.nanoTime(),
+            isUser = true,
+            text = clean
+        )
+        _uiState.update { it.copy(assistantChat = it.assistantChat + userEntry) }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            val reply = engine.withEngineLock {
+                NetworkEngineerAssistant.ask(engine, clean, _uiState.value.assistantMode)
+            }
+            val aiEntry = AssistantChatEntry(
+                id = System.nanoTime() + 1L,
+                isUser = false,
+                text = reply.message,
+                toolsUsed = reply.toolsInvoked,
+                proposedActions = reply.proposedActions,
+                hasBlueprint = reply.designBlueprint != null
+            )
+            _uiState.update { it.copy(assistantChat = it.assistantChat + aiEntry) }
+        }
+    }
+
+    fun approveProposedAction(action: ProposedCliAction) {
+        viewModelScope.launch(Dispatchers.Default) {
+            var appliedSummary = ""
+            engine.withEngineLock {
+                val dev = engine.topology.getDevice(DeviceId(action.targetDeviceId)) as? CiscoIosDevice
+                if (dev != null) {
+                    dev.cli.execute("enable")
+                    for (cmd in action.commands) {
+                        dev.cli.execute(cmd)
+                    }
+                    appliedSummary = "Approved & applied ${action.commands.size} CLI commands on ${dev.hostname}"
+                    engine.recordEvent(
+                        deviceId = dev.id,
+                        category = NetworkEventCategory.SYSTEM,
+                        title = "AI Action Approved",
+                        detail = appliedSummary
+                    )
+                    refreshOpenTerminal(dev)
+                } else {
+                    appliedSummary = "Target device ${action.targetDeviceId} not found"
+                }
+            }
+            publishTopologyState()
+            _uiState.update { state ->
+                val updatedChat = state.assistantChat.map { entry ->
+                    entry.copy(
+                        proposedActions = entry.proposedActions.map { act ->
+                            if (act.actionId == action.actionId) act.copy(applied = true) else act
+                        }
+                    )
+                }
+                state.copy(assistantChat = updatedChat, statusBanner = appliedSummary)
+            }
+            runNetworkDiagnostics()
+        }
+    }
+
+    fun loadEnterpriseBlueprint() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val fresh = NetworkEngineerAssistant.buildEnterpriseBlueprintTopology()
+            fresh.setMode(SimMode.REALTIME)
+            val zones = listOf(
+                MtrCanvasZone("z-wan", "WAN Edge & Perimeter ASA", 350f, 20f, 520f, 250f, 0xFFB91C1CL),
+                MtrCanvasZone("z-core", "Core MDF (Catalyst 9300)", 350f, 300f, 260f, 150f, 0xFF4F46E5L),
+                MtrCanvasZone("z-idf", "Access IDFs (2960-X / 9200L)", 80f, 480f, 760f, 280f, 0xFF0F766EL)
+            )
+            val notes = listOf(
+                MtrCanvasNote("n-1", "VLAN 20 Staff • VLAN 40 CCTV • VLAN 60 Guest", 80f, 310f),
+                MtrCanvasNote("n-2", "ASA5506: inside=100, outside=0 (stateful)", 620f, 200f)
+            )
+            attachNewEngine(
+                newEngine = fresh,
+                labName = "Enterprise Hotel Campus Blueprint",
+                banner = "Deployed live 9-device Enterprise Blueprint (C9300 + C2960-X + C9200L + ASA 5506-X + ISR 4321)!",
+                zones = zones,
+                notes = notes
+            )
+            _uiState.update { it.copy(activeNavTab = AppNavTab.TOPOLOGY) }
+        }
+    }
+
+    fun generateConfigValidation(deviceId: DeviceId, template: CiscoConfigGeneratorValidator.DeviceRoleTemplate) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val report = engine.withEngineLock {
+                val dev = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@withEngineLock null
+                CiscoConfigGeneratorValidator.generateForRole(dev, template)
+            }
+            _uiState.update { it.copy(configValidationReport = report) }
+        }
+    }
+
+    fun applyValidatedConfig(report: ConfigValidationReport) {
+        if (!report.isValid) {
+            _uiState.update { it.copy(statusBanner = "Cannot apply invalid config: ${report.unsupportedCommands.firstOrNull() ?: "unsupported commands"}") }
+            return
+        }
+        applyCliFixToDevice(report.deviceId, report.generatedCommands)
+        _uiState.update {
+            it.copy(
+                configValidationReport = null,
+                statusBanner = "Applied validated config to ${report.hostname} (${report.generatedCommands.size} commands)"
+            )
+        }
     }
 
     fun openPhysicalRack(deviceId: DeviceId) {
@@ -1677,6 +2236,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 is PcDevice -> device.ipv4Address?.toCidrString()
                 else -> device.interfaces.values.firstOrNull { it.ipAddress != null }?.ipAddress?.toCidrString()
             }
+            val modelLabel = (device as? CiscoIosDevice)?.hardwareModel?.displayName ?: device.deviceType.modelNumber
             DeviceNodeUi(
                 id = device.id,
                 hostname = device.hostname,
@@ -1688,7 +2248,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 upPortCount = ports.count { it.ledState == PortLedState.GREEN_UP },
                 totalPortCount = ports.size,
                 ports = ports,
-                hardwareSlots = slots
+                hardwareSlots = slots,
+                hardwareModelLabel = modelLabel
             )
         }
 
@@ -1711,8 +2272,15 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
+        val traces = engine.traceHistory.takeLast(500)
+        val events = engine.networkEvents.takeLast(500)
         _uiState.update { state ->
-            state.copy(devices = deviceNodes, links = linkUis)
+            state.copy(
+                devices = deviceNodes,
+                links = linkUis,
+                capturedTraces = traces,
+                networkEvents = events
+            )
         }
     }
 

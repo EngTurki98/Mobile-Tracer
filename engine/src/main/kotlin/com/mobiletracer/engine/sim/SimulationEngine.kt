@@ -90,8 +90,45 @@ class SimulationEngine(
     val traceHistory: List<PacketTraceRecord>
         get() = synchronized(lock) { _traceHistory.toList() }
 
+    private val networkEventCounter = AtomicLong(0L)
+    private val _networkEvents = ArrayDeque<com.mobiletracer.engine.model.NetworkEventRecord>()
+
+    val networkEvents: List<com.mobiletracer.engine.model.NetworkEventRecord>
+        get() = synchronized(lock) { _networkEvents.toList() }
+
     init {
         topology.attachEngine(this)
+    }
+
+    fun recordEvent(
+        deviceId: DeviceId,
+        category: com.mobiletracer.engine.model.NetworkEventCategory,
+        title: String,
+        detail: String,
+        interfaceName: InterfaceName? = null,
+        severity: String = "INFO"
+    ): com.mobiletracer.engine.model.NetworkEventRecord {
+        return synchronized(lock) {
+            val rec = com.mobiletracer.engine.model.NetworkEventRecord(
+                eventId = networkEventCounter.incrementAndGet(),
+                timestampMs = _currentTimeMs,
+                deviceId = deviceId,
+                interfaceName = interfaceName,
+                category = category,
+                severity = severity,
+                title = title,
+                detail = detail
+            )
+            if (_networkEvents.size >= 1_000) {
+                _networkEvents.removeFirst()
+            }
+            _networkEvents.addLast(rec)
+            rec
+        }
+    }
+
+    fun clearNetworkEvents() {
+        synchronized(lock) { _networkEvents.clear() }
     }
 
     fun setMode(newMode: SimMode) {

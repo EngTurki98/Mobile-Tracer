@@ -61,14 +61,16 @@ open class SwitchDevice(
     macGenerator: MacAddressGenerator = MacAddressGenerator(oui = 0x000C_29L),
     agingTimeMs: Long = MacAddressTable.DEFAULT_AGING_TIME_MS,
     canvasX: Float = 0f,
-    canvasY: Float = 0f
+    canvasY: Float = 0f,
+    hardwareModel: com.mobiletracer.engine.model.CiscoHardwareModel = com.mobiletracer.engine.model.CiscoHardwareModel.defaultFor(deviceType)
 ) : CiscoIosDevice(
     id = id,
     hostname = hostname,
     deviceType = deviceType,
     defaultHostname = "Switch",
     defaultInterfaceAdminState = AdminState.UP,
-    iosVersion = "15.0(2)SE4",
+    hardwareModel = hardwareModel,
+    iosVersion = hardwareModel.iosVersion,
     canvasX = canvasX,
     canvasY = canvasY
 ) {
@@ -77,6 +79,7 @@ open class SwitchDevice(
     val macTable: MacAddressTable = MacAddressTable(agingTimeMs = agingTimeMs)
     val vtpEngine: VtpEngine = VtpEngine()
     val portSecurity: PortSecurityEngine = PortSecurityEngine()
+    val l2Security: com.mobiletracer.engine.l2.L2SecurityEngine = com.mobiletracer.engine.l2.L2SecurityEngine()
 
     val etherChannel: EtherChannelEngine = EtherChannelEngine(
         baseMac = baseMac,
@@ -96,6 +99,11 @@ open class SwitchDevice(
         onBpduGuardTriggered = { logicalPort ->
             val targetPorts = physicalPortsForLogical(logicalPort)
             for (p in targetPorts) {
+                logSyslog(
+                    "SPANTREE", 2, "BLOCK_BPDUGUARD",
+                    "Received BPDU on port ${p.canonical} with BPDU Guard enabled. Disabling port.",
+                    com.mobiletracer.engine.model.NetworkEventCategory.STP, p
+                )
                 triggerErrDisable(p, ErrDisableReason.BPDU_GUARD)
             }
         },
@@ -115,33 +123,75 @@ open class SwitchDevice(
     override fun defaultModuleIsSwitchport(): Boolean = true
 
     init {
-        for (port in 1..fastEthernetPorts) {
-            registerInterface(
-                NetworkInterface(
-                    deviceId = id,
-                    name = InterfaceName.fastEthernet(0, port),
-                    macAddress = macGenerator.next(),
-                    maxSpeed = LinkSpeed.MBPS_100,
-                    mediaRole = MediaRole.MDIX,
-                    initialAdminState = AdminState.UP,
-                    autoMdixEnabled = true,
-                    isSwitchport = true
+        val isModernCatalystStack = hardwareModel == com.mobiletracer.engine.model.CiscoHardwareModel.CATALYST_2960X ||
+            hardwareModel == com.mobiletracer.engine.model.CiscoHardwareModel.CATALYST_9200L ||
+            hardwareModel == com.mobiletracer.engine.model.CiscoHardwareModel.CATALYST_9300
+
+        if (isModernCatalystStack) {
+            val accessCount = fastEthernetPorts.coerceAtLeast(1)
+            for (port in 1..accessCount) {
+                registerInterface(
+                    NetworkInterface(
+                        deviceId = id,
+                        name = InterfaceName(InterfaceType.GIGABIT_ETHERNET, "1/0/$port"),
+                        macAddress = macGenerator.next(),
+                        maxSpeed = LinkSpeed.MBPS_1000,
+                        mediaRole = MediaRole.MDIX,
+                        initialAdminState = AdminState.UP,
+                        autoMdixEnabled = true,
+                        isSwitchport = true
+                    )
                 )
-            )
-        }
-        for (port in 1..gigabitEthernetPorts) {
-            registerInterface(
-                NetworkInterface(
-                    deviceId = id,
-                    name = InterfaceName.gigabitEthernet(0, port),
-                    macAddress = macGenerator.next(),
-                    maxSpeed = LinkSpeed.MBPS_1000,
-                    mediaRole = MediaRole.MDIX,
-                    initialAdminState = AdminState.UP,
-                    autoMdixEnabled = true,
-                    isSwitchport = true
+            }
+            val uplinkType = if (hardwareModel == com.mobiletracer.engine.model.CiscoHardwareModel.CATALYST_9200L) {
+                InterfaceType.GIGABIT_ETHERNET
+            } else {
+                InterfaceType.TEN_GIGABIT_ETHERNET
+            }
+            val uplinkCount = if (hardwareModel == com.mobiletracer.engine.model.CiscoHardwareModel.CATALYST_2960X) 2 else 4
+            for (port in 1..uplinkCount) {
+                registerInterface(
+                    NetworkInterface(
+                        deviceId = id,
+                        name = InterfaceName(uplinkType, "1/1/$port"),
+                        macAddress = macGenerator.next(),
+                        maxSpeed = LinkSpeed.MBPS_1000,
+                        mediaRole = MediaRole.MDIX,
+                        initialAdminState = AdminState.UP,
+                        autoMdixEnabled = true,
+                        isSwitchport = true
+                    )
                 )
-            )
+            }
+        } else {
+            for (port in 1..fastEthernetPorts) {
+                registerInterface(
+                    NetworkInterface(
+                        deviceId = id,
+                        name = InterfaceName.fastEthernet(0, port),
+                        macAddress = macGenerator.next(),
+                        maxSpeed = LinkSpeed.MBPS_100,
+                        mediaRole = MediaRole.MDIX,
+                        initialAdminState = AdminState.UP,
+                        autoMdixEnabled = true,
+                        isSwitchport = true
+                    )
+                )
+            }
+            for (port in 1..gigabitEthernetPorts) {
+                registerInterface(
+                    NetworkInterface(
+                        deviceId = id,
+                        name = InterfaceName.gigabitEthernet(0, port),
+                        macAddress = macGenerator.next(),
+                        maxSpeed = LinkSpeed.MBPS_1000,
+                        mediaRole = MediaRole.MDIX,
+                        initialAdminState = AdminState.UP,
+                        autoMdixEnabled = true,
+                        isSwitchport = true
+                    )
+                )
+            }
         }
         registerHardwareSlot(
             com.mobiletracer.engine.physical.HardwareSlot(
@@ -434,6 +484,84 @@ open class SwitchDevice(
                 frame = frame
             )
             return
+        }
+
+        // Layer 2 Security: DHCP Snooping, Dynamic ARP Inspection (DAI), and IP Source Guard
+        when (val l3Payload = frame.payload) {
+            is com.mobiletracer.engine.packet.ArpPacket -> {
+                val daiRes = l2Security.evaluateDai(ingressInterface, vlanId, l3Payload)
+                if (!daiRes.permitted) {
+                    ingress.counters.rxDrops++
+                    logSyslog(
+                        "SW_DAI", 4, "DHCP_SNOOPING_DENY",
+                        daiRes.reason ?: "ARP denied by DAI",
+                        com.mobiletracer.engine.model.NetworkEventCategory.SECURITY, ingressInterface
+                    )
+                    engine.recordTrace(
+                        deviceId = id,
+                        interfaceName = ingressInterface,
+                        linkId = ingress.connectedLinkId,
+                        action = PacketTraceAction.DROPPED,
+                        layer = OsiLayer.LAYER_2_DATA_LINK,
+                        summary = "${daiRes.feature}: ${daiRes.reason}",
+                        frame = frame
+                    )
+                    return
+                }
+            }
+            is com.mobiletracer.engine.packet.Ipv4Packet -> {
+                val udp = l3Payload.payload as? com.mobiletracer.engine.packet.UdpPacket
+                val dhcp = udp?.appPayload as? com.mobiletracer.engine.packet.DhcpPayload
+                if (dhcp != null) {
+                    val snoopRes = l2Security.evaluateDhcpPacket(ingressInterface, vlanId, dhcp, engine.currentTimeMs)
+                    if (!snoopRes.permitted) {
+                        ingress.counters.rxDrops++
+                        logSyslog(
+                            "DHCP_SNOOPING", 5, "DROP",
+                            snoopRes.reason ?: "DHCP server packet dropped on untrusted port",
+                            com.mobiletracer.engine.model.NetworkEventCategory.SECURITY, ingressInterface
+                        )
+                        engine.recordTrace(
+                            deviceId = id,
+                            interfaceName = ingressInterface,
+                            linkId = ingress.connectedLinkId,
+                            action = PacketTraceAction.DROPPED,
+                            layer = OsiLayer.LAYER_2_DATA_LINK,
+                            summary = "${snoopRes.feature}: ${snoopRes.reason}",
+                            frame = frame
+                        )
+                        return
+                    }
+                    // Legitimate DHCP ACK from trusted port -> learn snooping binding on client's MAC port!
+                    if (dhcp.messageType == com.mobiletracer.engine.packet.DhcpMessageType.ACK) {
+                        val clientPort = macTable.lookup(vlanId, dhcp.clientMac)?.port
+                        if (clientPort != null) {
+                            l2Security.recordBindingFromAck(clientPort, vlanId, dhcp, engine.currentTimeMs)
+                        }
+                    }
+                } else {
+                    val ipsgRes = l2Security.evaluateIpSourceGuard(ingressInterface, vlanId, frame, l3Payload)
+                    if (!ipsgRes.permitted) {
+                        ingress.counters.rxDrops++
+                        logSyslog(
+                            "IP_SOURCE_GUARD", 4, "DROP",
+                            ipsgRes.reason ?: "IP Source Guard violation",
+                            com.mobiletracer.engine.model.NetworkEventCategory.SECURITY, ingressInterface
+                        )
+                        engine.recordTrace(
+                            deviceId = id,
+                            interfaceName = ingressInterface,
+                            linkId = ingress.connectedLinkId,
+                            action = PacketTraceAction.DROPPED,
+                            layer = OsiLayer.LAYER_2_DATA_LINK,
+                            summary = "${ipsgRes.feature}: ${ipsgRes.reason}",
+                            frame = frame
+                        )
+                        return
+                    }
+                }
+            }
+            else -> Unit
         }
 
         // Evict aged CAM entries & learn source MAC on logical ingress port
@@ -831,9 +959,21 @@ open class SwitchDevice(
                 "mac address-table static ${entry.macAddress.toCiscoString()} vlan ${entry.vlanId.value} interface ${entry.port.canonical}"
             )
         }
+        if (l2Security.dhcpSnoopingEnabled) {
+            builder.appendLine("ip dhcp snooping")
+        }
+        if (l2Security.dhcpSnoopingVlans.isNotEmpty()) {
+            builder.appendLine("ip dhcp snooping vlan ${l2Security.dhcpSnoopingVlans.sortedBy { it.value }.joinToString(",") { it.value.toString() }}")
+        }
+        if (l2Security.daiEnabledVlans.isNotEmpty()) {
+            builder.appendLine("ip arp inspection vlan ${l2Security.daiEnabledVlans.sortedBy { it.value }.joinToString(",") { it.value.toString() }}")
+        }
     }
 
     override fun appendDeviceSpecificInterfaceConfig(builder: StringBuilder, iface: NetworkInterface) {
+        if (iface.name in l2Security.dhcpSnoopingTrustedPorts) builder.appendLine(" ip dhcp snooping trust")
+        if (iface.name in l2Security.daiTrustedPorts) builder.appendLine(" ip arp inspection trust")
+        if (iface.name in l2Security.ipSourceGuardPorts) builder.appendLine(" ip verify source")
         val stpCfg = stpEngine.portConfigs[iface.name]
         if (stpCfg != null) {
             if (stpCfg.portFast) builder.appendLine(" spanning-tree portfast")
@@ -875,6 +1015,7 @@ open class SwitchDevice(
         stpEngine.reset()
         etherChannel.reset()
         portSecurity.reset()
+        l2Security.clear()
         vtpEngine.mode = VtpMode.SERVER
         vtpEngine.version = 2
         vtpEngine.setDomain("")
