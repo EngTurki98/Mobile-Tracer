@@ -24,11 +24,13 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.Cable
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Hub
@@ -38,13 +40,17 @@ import androidx.compose.material.icons.filled.Mail
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.SettingsInputAntenna
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -75,12 +81,15 @@ import com.mobiletracer.app.ui.dialogs.PortPickerDialog
 import com.mobiletracer.app.ui.inspector.PduInspectorDialog
 import com.mobiletracer.app.ui.inspector.ProtocolFilterDialog
 import com.mobiletracer.app.ui.inspector.SimulationControlsBar
+import com.mobiletracer.app.ui.labs.GuidedLabLibraryDialog
+import com.mobiletracer.app.ui.labs.LabGraderDialog
 import com.mobiletracer.app.ui.physical.PhysicalRackDialog
 import com.mobiletracer.app.ui.theme.MobileTracerTheme
 import com.mobiletracer.app.viewmodel.DeviceNodeUi
 import com.mobiletracer.app.viewmodel.TopologyViewModel
 import com.mobiletracer.app.viewmodel.WorkspaceTool
 import com.mobiletracer.app.viewmodel.WorkspaceUiState
+import com.mobiletracer.engine.labs.BuiltInLabCatalog
 import com.mobiletracer.engine.model.DeviceType
 import com.mobiletracer.engine.physical.CableType
 import com.mobiletracer.engine.sim.SimulationModeController
@@ -126,6 +135,8 @@ private fun MobileTracerWorkspaceScreen(
     onImportMtr: () -> Unit
 ) {
     var showLabDialog by remember { mutableStateOf(false) }
+    var showGuidedLibraryDialog by remember { mutableStateOf(false) }
+    var showLabGraderDialog by remember { mutableStateOf(false) }
     var showDeviceLinksDialog by remember { mutableStateOf(false) }
     var showProtocolFilterDialog by remember { mutableStateOf(false) }
 
@@ -133,6 +144,7 @@ private fun MobileTracerWorkspaceScreen(
     val sheetDevice = state.devices.firstOrNull { it.id == state.openSheetDeviceId }
     val awaitingPortDevice = state.devices.firstOrNull { it.id == state.cableDraft.awaitingPortForDeviceId }
     val physicalRackDevice = state.devices.firstOrNull { it.id == state.physicalRackDeviceId }
+    val activeGuidedLab = state.activeGuidedLabId?.let { BuiltInLabCatalog.findById(it) }
 
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -156,12 +168,20 @@ private fun MobileTracerWorkspaceScreen(
                     }
                 },
                 actions = {
+                    // Guided CCNA & CCNP Lab Pack button
+                    IconButton(onClick = { showGuidedLibraryDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Default.School,
+                            contentDescription = "Guided CCNA & CCNP Labs",
+                            tint = if (activeGuidedLab != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     // Realtime vs Simulation Mode pill button
                     Surface(
                         onClick = viewModel::toggleSimulationMode,
                         shape = RoundedCornerShape(10.dp),
                         color = if (state.isSimulationMode) Color(0xFFD97706) else Color(0xFF059669),
-                        modifier = Modifier.padding(end = 4.dp)
+                        modifier = Modifier.padding(end = 2.dp)
                     ) {
                         Text(
                             text = if (state.isSimulationMode) "SIM" else "REAL",
@@ -169,7 +189,7 @@ private fun MobileTracerWorkspaceScreen(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
                         )
                     }
                     IconButton(onClick = viewModel::togglePortLabels) {
@@ -207,6 +227,54 @@ private fun MobileTracerWorkspaceScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            if (activeGuidedLab != null) {
+                val pct = state.activeLabGrade?.percentComplete ?: 0
+                val passed = state.activeLabGrade?.isCompleted == true
+                Surface(
+                    onClick = { showLabGraderDialog = true },
+                    color = if (passed) Color(0xFF14532D).copy(alpha = 0.25f) else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.FactCheck,
+                                contentDescription = null,
+                                tint = if (passed) Color(0xFF22C55E) else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "${activeGuidedLab.track.displayName} • $pct% Complete",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            TextButton(
+                                onClick = { viewModel.gradeActiveLab() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text(if (state.isGradingLab) "Grading..." else "Grade Now", fontSize = 11.sp)
+                            }
+                            TextButton(
+                                onClick = { showLabGraderDialog = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("Objectives", fontSize = 11.sp)
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (passed) Color(0xFF22C55E) else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
             if (state.statusBanner != null) {
                 Row(
                     modifier = Modifier
@@ -332,6 +400,29 @@ private fun MobileTracerWorkspaceScreen(
                 )
             }
         }
+    }
+
+    if (showGuidedLibraryDialog) {
+        GuidedLabLibraryDialog(
+            activeLabId = state.activeGuidedLabId,
+            progressMap = state.labProgressMap,
+            onStartLab = { labId ->
+                viewModel.loadGuidedLab(labId)
+                showLabGraderDialog = true
+            },
+            onDismiss = { showGuidedLibraryDialog = false }
+        )
+    }
+
+    if (showLabGraderDialog && activeGuidedLab != null) {
+        LabGraderDialog(
+            lab = activeGuidedLab,
+            report = state.activeLabGrade,
+            isGrading = state.isGradingLab,
+            onGradeNow = { viewModel.gradeActiveLab() },
+            onResetLab = viewModel::resetActiveGuidedLab,
+            onDismiss = { showLabGraderDialog = false }
+        )
     }
 
     if (awaitingPortDevice != null) {
@@ -496,6 +587,15 @@ private fun BottomPaletteDock(
                 }
                 item {
                     DockAddButton("PC", Icons.Default.Computer) { onAddDevice(DeviceType.PC) }
+                }
+                item {
+                    DockAddButton("Server", Icons.Default.Dns) { onAddDevice(DeviceType.SERVER) }
+                }
+                item {
+                    DockAddButton("AP", Icons.Default.Wifi) { onAddDevice(DeviceType.ACCESS_POINT) }
+                }
+                item {
+                    DockAddButton("WLC", Icons.Default.SettingsInputAntenna) { onAddDevice(DeviceType.WLC) }
                 }
                 val cables = listOf(
                     "Auto Cable" to CableType.AUTO,

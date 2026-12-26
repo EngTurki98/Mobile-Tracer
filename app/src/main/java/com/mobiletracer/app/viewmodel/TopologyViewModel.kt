@@ -2,16 +2,26 @@ package com.mobiletracer.app.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.mobiletracer.app.storage.AutoSaveSnapshotEntity
 import com.mobiletracer.app.storage.LabFileStorage
+import com.mobiletracer.app.storage.LabProgressEntity
+import com.mobiletracer.app.storage.MobileTracerDatabase
 import com.mobiletracer.app.storage.SavedLabInfo
 import com.mobiletracer.engine.cli.PcCommandPrompt
+import com.mobiletracer.engine.device.AccessPointDevice
 import com.mobiletracer.engine.device.CiscoIosDevice
 import com.mobiletracer.engine.device.NetworkDevice
 import com.mobiletracer.engine.device.PcDevice
 import com.mobiletracer.engine.device.RouterDevice
+import com.mobiletracer.engine.device.ServerDevice
 import com.mobiletracer.engine.device.SwitchDevice
+import com.mobiletracer.engine.device.WlcDevice
+import com.mobiletracer.engine.labs.BuiltInLabCatalog
+import com.mobiletracer.engine.labs.LabGradeReport
+import com.mobiletracer.engine.labs.LabGradingEngine
 import com.mobiletracer.engine.model.DeviceId
 import com.mobiletracer.engine.model.DeviceType
 import com.mobiletracer.engine.model.InterfaceName
@@ -139,18 +149,25 @@ data class WorkspaceUiState(
     val iosTerminal: IosTerminalUiState? = null,
     val pcDesktop: PcDesktopUiState? = null,
     val savedLabs: List<SavedLabInfo> = emptyList(),
+    val activeGuidedLabId: String? = null,
+    val activeLabGrade: LabGradeReport? = null,
+    val labProgressMap: Map<String, LabProgressEntity> = emptyMap(),
+    val isGradingLab: Boolean = false,
     val statusBanner: String? = null
 )
 
 /**
- * Primary Phase 3 MVVM ViewModel coordinating the 60fps Compose Topology Canvas,
- * slide-up Cisco IOS Terminal, PC Desktop Tools, and `.mtr` lab persistence.
+ * Primary MVVM ViewModel coordinating the 60fps Compose Topology Canvas,
+ * slide-up Cisco IOS Terminal, PC Desktop Tools, Guided CCNA/CCNP Auto-Grader,
+ * Room DB progress/auto-save, and `.mtr` lab persistence.
  *
  * All discrete-event engine execution stays strictly off the main thread on [Dispatchers.Default].
  */
 class TopologyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val storage = LabFileStorage(application.applicationContext)
+    private val database = MobileTracerDatabase.getInstance(application.applicationContext)
+    private val labProgressDao = database.labProgressDao()
     private val macGenerator = MacAddressGenerator(oui = 0x000C_29L, initialNic = 0x0020_01L)
 
     private var engine: SimulationEngine = SimulationEngine(initialMode = SimMode.REALTIME)
@@ -170,8 +187,101 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            labProgressDao.observeAllProgress().collect { list ->
+                _uiState.update { it.copy(labProgressMap = list.associateBy { e -> e.labId }) }
+            }
+        }
         loadStarterTopology()
         refreshSavedLabsList()
+    }
+
+    fun loadGuidedLab(labId: String) {
+        val lab = BuiltInLabCatalog.findById(labId) ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            val fresh = lab.buildInitialTopology()
+            fresh.setMode(SimMode.REALTIME)
+            attachNewEngine(
+                newEngine = fresh,
+                labName = "Lab #${lab.number.toString().padStart(2, '0')}: ${lab.title}",
+                banner = "Loaded ${lab.track.displayName} Lab #${lab.number}: ${lab.title}",
+                guidedLabId = lab.id
+            )
+            // Record lab opened in Room DB
+            viewModelScope.launch(Dispatchers.IO) {
+                val existing = labProgressDao.getProgress(lab.id)
+                val now = System.currentTimeMillis()
+                labProgressDao.upsertProgress(
+                    LabProgressEntity(
+                        labId = lab.id,
+                        bestPercent = existing?.bestPercent ?: 0,
+                        isCompleted = existing?.isCompleted ?: false,
+                        attempts = (existing?.attempts ?: 0) + 1,
+                        lastOpenedMs = now,
+                        completedAtMs = existing?.completedAtMs
+                    )
+                )
+            }
+            gradeActiveLab(silent = true)
+        }
+    }
+
+    fun resetActiveGuidedLab() {
+        val labId = _uiState.value.activeGuidedLabId ?: return
+        loadGuidedLab(labId)
+    }
+
+    fun gradeActiveLab(silent: Boolean = false) {
+        val labId = _uiState.value.activeGuidedLabId ?: return
+        val lab = BuiltInLabCatalog.findById(labId) ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update { it.copy(isGradingLab = true) }
+            val report = LabGradingEngine.grade(lab, engine)
+            publishTopologyState()
+            _uiState.update { state ->
+                state.copy(
+                    activeLabGrade = report,
+                    isGradingLab = false,
+                    statusBanner = if (silent) {
+                        state.statusBanner
+                    } else if (report.isCompleted) {
+                        "Lab #${lab.number} PASSED! 100% (${report.earnedPoints}/${report.totalPoints} pts)"
+                    } else {
+                        "Graded Lab #${lab.number}: ${report.percentComplete}% (${report.earnedPoints}/${report.totalPoints} pts)"
+                    }
+                )
+            }
+            // Persist progress + auto-save snapshot in Room DB
+            viewModelScope.launch(Dispatchers.IO) {
+                val now = System.currentTimeMillis()
+                val existing = labProgressDao.getProgress(lab.id)
+                val best = maxOf(existing?.bestPercent ?: 0, report.percentComplete)
+                val done = (existing?.isCompleted == true) || report.isCompleted
+                labProgressDao.upsertProgress(
+                    LabProgressEntity(
+                        labId = lab.id,
+                        bestPercent = best,
+                        isCompleted = done,
+                        attempts = (existing?.attempts ?: 0) + if (silent) 0 else 1,
+                        lastOpenedMs = now,
+                        completedAtMs = existing?.completedAtMs ?: if (report.isCompleted) now else null
+                    )
+                )
+                runCatching {
+                    val doc = MtrLabSerializer.captureFromEngine(engine, labName = _uiState.value.labName)
+                    val b64 = Base64.encodeToString(MtrLabSerializer.encodeToMtrBytes(doc), Base64.NO_WRAP)
+                    labProgressDao.saveAutoSnapshot(
+                        AutoSaveSnapshotEntity(
+                            slotId = "latest",
+                            labId = lab.id,
+                            labName = _uiState.value.labName,
+                            savedAtMs = now,
+                            mtrBase64 = b64
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun loadStarterTopology() {
@@ -237,7 +347,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             attachNewEngine(
                 newEngine = fresh,
                 labName = "Starter Campus LAN",
-                banner = "Loaded Starter Campus LAN — open R1 CLI and run 'no shut' on Gi0/0 to watch the LED turn green!"
+                banner = "Loaded Starter Campus LAN — tap the graduation cap icon for 22 CCNA & CCNP Guided Labs!"
             )
         }
     }
@@ -252,7 +362,12 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun attachNewEngine(newEngine: SimulationEngine, labName: String, banner: String?) {
+    private fun attachNewEngine(
+        newEngine: SimulationEngine,
+        labName: String,
+        banner: String?,
+        guidedLabId: String? = null
+    ) {
         engine.stopRealtimeLoop()
         snapshotCollectorJob?.cancel()
         simAutoPlayJob?.cancel()
@@ -271,6 +386,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { current ->
             current.copy(
                 labName = labName,
+                activeGuidedLabId = guidedLabId,
+                activeLabGrade = null,
                 selectedDeviceId = null,
                 openSheetDeviceId = null,
                 activeTool = WorkspaceTool.SELECT_MOVE,
@@ -306,6 +423,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 DeviceType.ROUTER -> "R"
                 DeviceType.SWITCH_L3 -> "MLS"
                 DeviceType.SWITCH_L2 -> "SW"
+                DeviceType.SERVER -> "SRV"
+                DeviceType.ACCESS_POINT -> "AP"
+                DeviceType.WLC -> "WLC"
                 else -> "PC"
             }
             var idx = 1
@@ -317,6 +437,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 DeviceType.ROUTER -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
                 DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
                 DeviceType.SWITCH_L2 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                DeviceType.SERVER -> ServerDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                DeviceType.ACCESS_POINT -> AccessPointDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                DeviceType.WLC -> WlcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
                 else -> PcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
             }
             engine.topology.addDevice(device)
@@ -603,6 +726,25 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                         openSheetDeviceId = deviceId,
                         iosTerminal = null,
                         pcDesktop = buildPcDesktopState(device, lines)
+                    )
+                }
+            }
+            is AccessPointDevice -> {
+                val mode = if (device.isLightweightMode) "LWAP (CAPWAP ${if (device.capwapTunnelUp) "UP" else "DOWN"})" else "Autonomous"
+                val ssids = device.wlanProfiles.values.joinToString { it.ssid }.ifEmpty { "none" }
+                _uiState.update {
+                    it.copy(
+                        selectedDeviceId = deviceId,
+                        statusBanner = "${device.hostname} [$mode] • SSIDs: $ssids • Clients: ${device.associatedClients.size}"
+                    )
+                }
+            }
+            is WlcDevice -> {
+                val ssids = device.wlans.values.joinToString { it.ssid }.ifEmpty { "none" }
+                _uiState.update {
+                    it.copy(
+                        selectedDeviceId = deviceId,
+                        statusBanner = "${device.hostname} (WLC) • Joined APs: ${device.joinedAps.size} • WLANs: $ssids"
                     )
                 }
             }

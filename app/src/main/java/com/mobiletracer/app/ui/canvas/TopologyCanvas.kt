@@ -472,6 +472,9 @@ private fun DrawScope.drawDeviceNode(
         DeviceType.ROUTER -> drawRouterIcon(center, radius, alpha)
         DeviceType.SWITCH_L3 -> drawMultilayerSwitchIcon(center, radius, alpha)
         DeviceType.SWITCH_L2 -> drawSwitchIcon(center, radius, alpha)
+        DeviceType.SERVER -> drawServerIcon(center, radius, alpha, device.poweredOn)
+        DeviceType.ACCESS_POINT -> drawAccessPointIcon(center, radius, alpha, device.poweredOn)
+        DeviceType.WLC -> drawWlcIcon(center, radius, alpha)
         else -> drawPcIcon(center, radius, alpha, device.poweredOn)
     }
 
@@ -638,6 +641,90 @@ private fun DrawScope.drawPcIcon(center: Offset, r: Float, alpha: Float, powered
         strokeWidth = (r * 0.14f).coerceAtLeast(3f),
         cap = StrokeCap.Round
     )
+}
+
+private fun DrawScope.drawServerIcon(center: Offset, r: Float, alpha: Float, poweredOn: Boolean) {
+    val w = r * 1.35f
+    val h = r * 2.05f
+    val topLeft = Offset(center.x - w / 2f, center.y - h / 2f)
+    drawRoundRect(
+        color = Color(0xFF1E293B).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.18f, r * 0.18f)
+    )
+    drawRoundRect(
+        color = Color(0xFF38BDF8).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.18f, r * 0.18f),
+        style = Stroke(width = r * 0.08f)
+    )
+    val slotH = h * 0.17f
+    val inset = w * 0.16f
+    for (i in 0 until 3) {
+        val y = topLeft.y + h * (0.14f + i * 0.26f)
+        drawRoundRect(
+            color = Color(0xFF334155).copy(alpha = alpha),
+            topLeft = Offset(topLeft.x + inset, y),
+            size = Size(w - inset * 2, slotH),
+            cornerRadius = CornerRadius(3f, 3f)
+        )
+        drawCircle(
+            color = if (poweredOn) Color(0xFF22C55E) else Color(0xFF64748B),
+            radius = (r * 0.08f).coerceAtLeast(2f),
+            center = Offset(topLeft.x + w - inset - r * 0.16f, y + slotH / 2f)
+        )
+    }
+}
+
+private fun DrawScope.drawAccessPointIcon(center: Offset, r: Float, alpha: Float, poweredOn: Boolean) {
+    val w = r * 1.95f
+    val h = r * 1.05f
+    val topLeft = Offset(center.x - w / 2f, center.y - h * 0.1f)
+    drawRoundRect(
+        color = Color(0xFF0369A1).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.25f, r * 0.25f)
+    )
+    drawRoundRect(
+        color = Color(0xFF7DD3FC).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.25f, r * 0.25f),
+        style = Stroke(width = r * 0.07f)
+    )
+    // Dual antennas + RF wave arcs
+    val waveColor = if (poweredOn) Color(0xFF38BDF8).copy(alpha = alpha) else Color(0xFF64748B)
+    val sw = (r * 0.09f).coerceAtLeast(2f)
+    drawLine(Color.White.copy(alpha = alpha), Offset(center.x - w * 0.28f, topLeft.y), Offset(center.x - w * 0.28f, topLeft.y - r * 0.55f), strokeWidth = sw, cap = StrokeCap.Round)
+    drawLine(Color.White.copy(alpha = alpha), Offset(center.x + w * 0.28f, topLeft.y), Offset(center.x + w * 0.28f, topLeft.y - r * 0.55f), strokeWidth = sw, cap = StrokeCap.Round)
+    drawCircle(color = waveColor, radius = r * 0.22f, center = Offset(center.x, topLeft.y - r * 0.35f), style = Stroke(width = sw))
+}
+
+private fun DrawScope.drawWlcIcon(center: Offset, r: Float, alpha: Float) {
+    val w = r * 2.15f
+    val h = r * 1.35f
+    val topLeft = Offset(center.x - w / 2f, center.y - h / 2f)
+    drawRoundRect(
+        color = Color(0xFF6D28D9).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.22f, r * 0.22f)
+    )
+    drawRoundRect(
+        color = Color(0xFFC4B5FD).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(r * 0.22f, r * 0.22f),
+        style = Stroke(width = r * 0.08f)
+    )
+    val c = Color.White.copy(alpha = alpha)
+    val sw = (r * 0.09f).coerceAtLeast(2f)
+    drawCircle(color = c, radius = r * 0.14f, center = center)
+    drawCircle(color = c, radius = r * 0.34f, center = center, style = Stroke(width = sw))
+    drawCircle(color = c.copy(alpha = alpha * 0.65f), radius = r * 0.52f, center = center, style = Stroke(width = sw))
 }
 
 private fun DrawScope.drawAnimatedPduEnvelope(
