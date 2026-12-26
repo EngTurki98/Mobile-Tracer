@@ -2,10 +2,13 @@ package com.mobiletracer.engine.device
 
 import com.mobiletracer.engine.l3.ArpEntry
 import com.mobiletracer.engine.l3.ArpProcess
+import com.mobiletracer.engine.l3.Ipv4RouteEntry
 import com.mobiletracer.engine.l3.PingProbeResult
 import com.mobiletracer.engine.l3.PingReplyStatus
 import com.mobiletracer.engine.l3.PingSession
 import com.mobiletracer.engine.l3.PingSummary
+import com.mobiletracer.engine.l3.RouteProtocol
+import com.mobiletracer.engine.l3.RoutingTable
 import com.mobiletracer.engine.model.DeviceId
 import com.mobiletracer.engine.model.DeviceType
 import com.mobiletracer.engine.model.InterfaceName
@@ -37,8 +40,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * - **SVIs (`interface Vlan <1-4094>`)**: automatically `up/up` when VLAN exists, is active,
  *   and has at least one `up/up` forwarding port in that VLAN.
  * - **Routed Ports (`no switchport`)**: dedicated L3 physical ports with their own IPv4 subnet.
- * - **`ip routing`**: real inter-VLAN / routed-port forwarding with TTL decrement, ARP per VLAN,
- *   ICMP Echo Reply, ICMP Time Exceeded, and ICMP Destination Unreachable.
+ * - **`ip routing` & `ip route`**: real connected, static, default, and floating-static IPv4
+ *   routing with TTL decrement, ARP per VLAN, ICMP Echo Reply, Time Exceeded, and Unreachable.
  */
 class MultilayerSwitchDevice(
     id: DeviceId,
@@ -62,12 +65,29 @@ class MultilayerSwitchDevice(
     private val pingIdCounter = AtomicInteger(800)
     private val activePings = LinkedHashMap<Int, PingSession>()
 
+    val routingTable: RoutingTable = RoutingTable()
+
     val arpProcess: ArpProcess = ArpProcess(
         deviceId = id,
         transmitFrame = { egressIface, frame, summary ->
             transmitFromL3Interface(egressIface, frame, summary)
         }
     )
+
+    fun connectedIpv4Routes(): List<Ipv4RouteEntry> =
+        _interfaces.values
+            .filter { !it.isSwitchport && it.isUpUp && it.ipAddress != null }
+            .map { iface ->
+                val cfg = iface.ipAddress!!
+                Ipv4RouteEntry(
+                    network = cfg.networkAddress,
+                    mask = cfg.mask,
+                    protocol = RouteProtocol.CONNECTED,
+                    adminDistance = 0,
+                    metric = 0L,
+                    egressInterface = iface.name
+                )
+            }
 
     fun getOrCreateSvi(vlanId: VlanId): NetworkInterface {
         val sviName = InterfaceName(InterfaceType.VLAN, vlanId.value.toString())
@@ -275,8 +295,9 @@ class MultilayerSwitchDevice(
             return
         }
 
-        val egress = findConnectedL3Interface(decremented.dstIp)
-        if (egress == null || egress.ipAddress == null) {
+        val route = routingTable.lookupIpv4(decremented.dstIp, connectedIpv4Routes())
+        val egress = route?.egressInterface?.let { _interfaces[it] }
+        if (route == null || egress == null || !egress.isUpUp || egress.ipAddress == null) {
             val ingressIp = ingressL3.ipAddress?.address ?: return
             val unreach = Ipv4Packet(
                 srcIp = ingressIp,
@@ -289,17 +310,21 @@ class MultilayerSwitchDevice(
                     embeddedHeader = packet.toHeaderSummary()
                 )
             )
-            arpProcess.sendIpv4Packet(engine, ingressL3.name, ingressIp, ingressL3.macAddress, packet.srcIp, unreach)
+            val errRoute = routingTable.lookupIpv4(packet.srcIp, connectedIpv4Routes())
+            val errEgress = errRoute?.egressInterface?.let { _interfaces[it] } ?: ingressL3
+            val errNextHop = errRoute?.nextHopIp ?: packet.srcIp
+            arpProcess.sendIpv4Packet(engine, errEgress.name, errEgress.ipAddress?.address ?: ingressIp, errEgress.macAddress, errNextHop, unreach)
             return
         }
 
+        val nextHop = route.nextHopIp ?: decremented.dstIp
         engine.recordTrace(
             deviceId = id,
             interfaceName = egress.name,
             linkId = egress.connectedLinkId,
             action = PacketTraceAction.FORWARDED,
             layer = OsiLayer.LAYER_3_NETWORK,
-            summary = "L3 Switch routed ${decremented.srcIp} -> ${decremented.dstIp} via ${egress.name.shortName} (TTL=${decremented.ttl})",
+            summary = "L3 Switch routed ${decremented.srcIp} -> ${decremented.dstIp} via ${egress.name.shortName} (${route.protocol.code}, TTL=${decremented.ttl})",
             frame = frame
         )
         arpProcess.sendIpv4Packet(
@@ -307,7 +332,7 @@ class MultilayerSwitchDevice(
             egressInterface = egress.name,
             senderIp = egress.ipAddress!!.address,
             senderMac = egress.macAddress,
-            nextHopIp = decremented.dstIp,
+            nextHopIp = nextHop,
             ipv4Packet = decremented
         )
     }
@@ -321,7 +346,9 @@ class MultilayerSwitchDevice(
     ) {
         when (icmp.type) {
             IcmpType.ECHO_REQUEST -> {
-                val egress = findConnectedL3Interface(ipv4.srcIp) ?: ingressL3
+                val route = routingTable.lookupIpv4(ipv4.srcIp, connectedIpv4Routes())
+                val egress = route?.egressInterface?.let { _interfaces[it] } ?: ingressL3
+                val nextHop = route?.nextHopIp ?: ipv4.srcIp
                 val replySrc = targetLocal.ipAddress?.address ?: egress.ipAddress?.address ?: return
                 val reply = Ipv4Packet(
                     srcIp = replySrc,
@@ -340,7 +367,7 @@ class MultilayerSwitchDevice(
                     egressInterface = egress.name,
                     senderIp = egress.ipAddress?.address ?: replySrc,
                     senderMac = egress.macAddress,
-                    nextHopIp = ipv4.srcIp,
+                    nextHopIp = nextHop,
                     ipv4Packet = reply
                 )
             }
@@ -390,8 +417,14 @@ class MultilayerSwitchDevice(
             sim.scheduleTimer(id, "l3sw-ping-$sessionId-$seq", (seq - 1).toLong() * intervalMs) {
                 if (!poweredOn || session.isFinished) return@scheduleTimer
                 session.sentCount++
-                val egress = findConnectedL3Interface(targetIp)
-                if (egress == null || egress.ipAddress == null) {
+                val localMatch = _interfaces.values.firstOrNull { !it.isSwitchport && it.isUpUp && it.ipAddress?.address == targetIp }
+                if (localMatch != null) {
+                    session.recordProbeResult(PingProbeResult(seq, PingReplyStatus.SUCCESS, targetIp, payloadBytes, 0L, 255))
+                    return@scheduleTimer
+                }
+                val route = routingTable.lookupIpv4(targetIp, connectedIpv4Routes())
+                val egress = route?.egressInterface?.let { _interfaces[it] }
+                if (route == null || egress == null || !egress.isUpUp || egress.ipAddress == null) {
                     session.recordProbeResult(PingProbeResult(seq, PingReplyStatus.DESTINATION_UNREACHABLE))
                     return@scheduleTimer
                 }
@@ -407,16 +440,20 @@ class MultilayerSwitchDevice(
                     identification = ipIdCounter.getAndIncrement(),
                     payload = IcmpPacket(IcmpType.ECHO_REQUEST, identifier = sessionId, sequence = seq, payloadBytes = payloadBytes)
                 )
-                arpProcess.sendIpv4Packet(sim, egress.name, egress.ipAddress!!.address, egress.macAddress, targetIp, ipv4)
+                arpProcess.sendIpv4Packet(sim, egress.name, egress.ipAddress!!.address, egress.macAddress, route.nextHopIp ?: targetIp, ipv4)
             }
         }
         return session
     }
 
-    private fun findConnectedL3Interface(dstIp: Ipv4Address): NetworkInterface? =
-        _interfaces.values.firstOrNull { iface ->
-            !iface.isSwitchport && iface.isUpUp && iface.ipAddress?.contains(dstIp) == true
+    override fun appendDeviceSpecificGlobalConfig(builder: StringBuilder) {
+        super.appendDeviceSpecificGlobalConfig(builder)
+        for (st in routingTable.staticIpv4Routes) {
+            val nh = st.nextHopIp?.toDottedDecimal() ?: st.egressInterface?.canonical ?: ""
+            val adSuffix = if (st.adminDistance != 1) " ${st.adminDistance}" else ""
+            builder.appendLine("ip route ${st.network} ${st.mask} $nh$adSuffix")
         }
+    }
 
     override fun onPowerOff() {
         arpProcess.clearDynamic()
@@ -428,6 +465,7 @@ class MultilayerSwitchDevice(
     override fun resetRunningStateToDefaults() {
         arpProcess.clearDynamic()
         activePings.clear()
+        routingTable.clear()
         val sviKeys = _interfaces.keys.filter { it.type == InterfaceType.VLAN }
         sviKeys.forEach { _interfaces.remove(it) }
         super.resetRunningStateToDefaults()

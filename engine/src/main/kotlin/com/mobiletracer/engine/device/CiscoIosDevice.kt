@@ -384,6 +384,9 @@ abstract class CiscoIosDevice(
         if (domainName != null) {
             appendLine("ip domain-name $domainName")
         }
+        if (rsaKeyModulusBits != null && domainName != null) {
+            appendLine("crypto key generate rsa modulus ${rsaKeyModulusBits}")
+        }
         if (deviceType == DeviceType.ROUTER && !ipRoutingEnabled) {
             appendLine("no ip routing")
         } else if (deviceType != DeviceType.ROUTER && ipRoutingEnabled) {
@@ -468,6 +471,7 @@ abstract class CiscoIosDevice(
                     }
                 }
             }
+            appendDeviceSpecificPreIpInterfaceConfig(this, iface)
             if (iface.ipAddress != null) {
                 appendLine(" ip address ${iface.ipAddress!!.address} ${iface.ipAddress!!.mask}")
             } else if (deviceType == DeviceType.ROUTER && !iface.name.slotPort.contains('.')) {
@@ -525,6 +529,8 @@ abstract class CiscoIosDevice(
     }
 
     protected open fun appendDeviceSpecificGlobalConfig(builder: StringBuilder) {}
+
+    protected open fun appendDeviceSpecificPreIpInterfaceConfig(builder: StringBuilder, iface: NetworkInterface) {}
 
     protected open fun appendDeviceSpecificInterfaceConfig(builder: StringBuilder, iface: NetworkInterface) {}
 
@@ -635,7 +641,7 @@ abstract class CiscoIosDevice(
         appendLine("---- -------------------------------- --------- -------------------------------")
         for (vlan in vlans.values.sortedBy { it.id }) {
             val ports = _interfaces.values
-                .filter { it.accessVlan == vlan.id }
+                .filter { it.isSwitchport && !it.operationalTrunk && it.accessVlan == vlan.id }
                 .sortedBy { it.name }
                 .joinToString(", ") { it.name.shortName }
             val status = if (vlan.active) "active" else "act/lshut"

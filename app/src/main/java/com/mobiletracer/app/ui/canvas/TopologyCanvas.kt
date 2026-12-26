@@ -75,17 +75,42 @@ fun TopologyCanvas(
     activeTool: WorkspaceTool,
     cableDraft: CableDraftState,
     activeSimHop: com.mobiletracer.engine.sim.SimulationPacketHop? = null,
+    fitTriggerVersion: Int = 0,
     showPortLabels: Boolean,
     snapToGrid: Boolean,
     darkMode: Boolean,
     onDeviceTap: (DeviceId) -> Unit,
+    onLinkTap: (LinkUi) -> Unit = {},
     onEnvelopeTap: (com.mobiletracer.engine.sim.SimulationPacketHop) -> Unit = {},
     onCanvasBackgroundTap: () -> Unit,
     onDeviceMoved: (DeviceId, Float, Float, Boolean) -> Unit,
+    onViewportCenterChanged: (Float, Float) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset(40f, 40f)) }
+    var canvasWidthPx by remember { mutableFloatStateOf(0f) }
+    var canvasHeightPx by remember { mutableFloatStateOf(0f) }
+
+    fun fitAllDevicesToViewport(targetDevices: List<DeviceNodeUi>, w: Float, h: Float) {
+        if (w <= 1f || h <= 1f) return
+        if (targetDevices.isEmpty()) {
+            scale = 1f
+            panOffset = Offset(w * 0.15f, h * 0.15f)
+            return
+        }
+        val minX = targetDevices.minOf { it.x } - 90f
+        val maxX = targetDevices.maxOf { it.x } + 90f
+        val minY = targetDevices.minOf { it.y } - 90f
+        val maxY = targetDevices.maxOf { it.y } + 110f
+        val contentW = (maxX - minX).coerceAtLeast(220f)
+        val contentH = (maxY - minY).coerceAtLeast(220f)
+        val fitScale = minOf(w / contentW, h / contentH).coerceIn(0.45f, 1.35f)
+        val centerX = (minX + maxX) / 2f
+        val centerY = (minY + maxY) / 2f
+        scale = fitScale
+        panOffset = Offset(w / 2f - centerX * fitScale, h / 2f - centerY * fitScale)
+    }
 
     val envelopeProgress = remember { androidx.compose.animation.core.Animatable(0f) }
     androidx.compose.runtime.LaunchedEffect(activeSimHop?.hopId) {
@@ -98,11 +123,27 @@ fun TopologyCanvas(
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(fitTriggerVersion, canvasWidthPx > 0f) {
+        if (canvasWidthPx > 0f && canvasHeightPx > 0f && devices.isNotEmpty()) {
+            fitAllDevicesToViewport(devices, canvasWidthPx, canvasHeightPx)
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(scale, panOffset, canvasWidthPx, canvasHeightPx) {
+        if (canvasWidthPx > 0f && canvasHeightPx > 0f) {
+            val worldCenterX = (canvasWidthPx / 2f - panOffset.x) / scale
+            val worldCenterY = (canvasHeightPx / 2f - panOffset.y) / scale
+            onViewportCenterChanged(worldCenterX, worldCenterY)
+        }
+    }
+
     val latestDevices by rememberUpdatedState(devices)
+    val latestLinks by rememberUpdatedState(links)
     val latestSnap by rememberUpdatedState(snapToGrid)
     val latestTool by rememberUpdatedState(activeTool)
     val latestActiveHop by rememberUpdatedState(activeSimHop)
     val latestOnTap by rememberUpdatedState(onDeviceTap)
+    val latestOnLinkTap by rememberUpdatedState(onLinkTap)
     val latestOnEnvelopeTap by rememberUpdatedState(onEnvelopeTap)
     val latestOnBgTap by rememberUpdatedState(onCanvasBackgroundTap)
     val latestOnMove by rememberUpdatedState(onDeviceMoved)
@@ -152,6 +193,17 @@ fun TopologyCanvas(
                             }
                         } else null
 
+                        val hitLink = if (!hitEnvelope && hitDevice == null && latestTool == WorkspaceTool.SELECT_MOVE) {
+                            val byId = latestDevices.associateBy { it.id }
+                            latestLinks.firstOrNull { link ->
+                                val a = byId[link.deviceAId]
+                                val b = byId[link.deviceBId]
+                                if (a != null && b != null) {
+                                    distancePointToSegment(downWorld.x, downWorld.y, a.x, a.y, b.x, b.y) <= 20f / scale.coerceAtLeast(0.5f)
+                                } else false
+                            }
+                        } else null
+
                         var dragged = false
                         var dragDeviceId: DeviceId? = if (latestTool == WorkspaceTool.SELECT_MOVE) hitDevice?.id else null
                         var currentDragX = hitDevice?.x ?: 0f
@@ -165,6 +217,7 @@ fun TopologyCanvas(
                                     when {
                                         hitEnvelope && currentHop != null -> latestOnEnvelopeTap(currentHop)
                                         hitDevice != null -> latestOnTap(hitDevice.id)
+                                        hitLink != null -> latestOnLinkTap(hitLink)
                                         else -> latestOnBgTap()
                                     }
                                 } else if (dragDeviceId != null && latestSnap) {
@@ -181,7 +234,7 @@ fun TopologyCanvas(
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
                                 val oldScale = scale
-                                val newScale = (oldScale * zoomChange).coerceIn(0.45f, 2.6f)
+                                val newScale = (oldScale * zoomChange).coerceIn(0.40f, 2.6f)
                                 val ratio = newScale / oldScale
                                 panOffset = centroid - (centroid - panOffset) * ratio + panChange
                                 scale = newScale
@@ -207,6 +260,11 @@ fun TopologyCanvas(
                     }
                 }
         ) {
+            if (canvasWidthPx != size.width || canvasHeightPx != size.height) {
+                canvasWidthPx = size.width
+                canvasHeightPx = size.height
+            }
+
             drawWorldGrid(scale = scale, pan = panOffset, gridColor = gridColor)
 
             val deviceById = devices.associateBy { it.id }
@@ -270,12 +328,9 @@ fun TopologyCanvas(
             }
         }
 
-        // Recenter / Reset Zoom button
+        // Fit All Devices to Viewport button
         FilledTonalIconButton(
-            onClick = {
-                scale = 1f
-                panOffset = Offset(40f, 40f)
-            },
+            onClick = { fitAllDevicesToViewport(devices, canvasWidthPx, canvasHeightPx) },
             shape = CircleShape,
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -283,10 +338,21 @@ fun TopologyCanvas(
         ) {
             Icon(
                 imageVector = Icons.Default.CenterFocusStrong,
-                contentDescription = "Reset canvas zoom"
+                contentDescription = "Fit topology to screen"
             )
         }
     }
+}
+
+private fun distancePointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+    val dx = x2 - x1
+    val dy = y2 - y1
+    val lenSq = dx * dx + dy * dy
+    if (lenSq < 0.0001f) return hypot(px - x1, py - y1)
+    val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+    val projX = x1 + t * dx
+    val projY = y1 + t * dy
+    return hypot(px - projX, py - projY)
 }
 
 private fun worldToScreen(world: Offset, scale: Float, pan: Offset): Offset =

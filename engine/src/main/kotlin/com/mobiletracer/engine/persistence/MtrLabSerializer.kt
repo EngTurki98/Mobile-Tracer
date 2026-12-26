@@ -41,6 +41,15 @@ data class MtrLabDocument(
 }
 
 @Serializable
+data class MtrDhcpPoolSnapshot(
+    val name: String,
+    val network: String? = null,
+    val mask: String? = null,
+    val defaultRouter: String? = null,
+    val dnsServer: String? = null
+)
+
+@Serializable
 data class MtrDeviceSnapshot(
     val id: String,
     val hostname: String,
@@ -51,9 +60,20 @@ data class MtrDeviceSnapshot(
     val pcIpv4Address: String? = null,
     val pcSubnetMask: String? = null,
     val pcDefaultGateway: String? = null,
+    val pcDnsServer: String? = null,
     val runningConfig: String? = null,
     val startupConfig: String? = null,
-    val installedModules: Map<Int, com.mobiletracer.engine.physical.HardwareModuleType> = emptyMap()
+    val rsaKeyModulusBits: Int? = null,
+    val installedModules: Map<Int, com.mobiletracer.engine.physical.HardwareModuleType> = emptyMap(),
+    val serverDnsRecords: Map<String, String> = emptyMap(),
+    val serverAaaUsers: Map<String, String> = emptyMap(),
+    val serverTacacsKey: String? = null,
+    val serverRadiusKey: String? = null,
+    val serverDhcpPools: List<MtrDhcpPoolSnapshot> = emptyList(),
+    val wirelessLightweightMode: Boolean = false,
+    val wirelessWlans: List<com.mobiletracer.engine.device.WlanProfile> = emptyList(),
+    val wlcManagementIp: String? = null,
+    val wlcManagementMask: String? = null
 )
 
 @Serializable
@@ -73,7 +93,7 @@ data class MtrLinkSnapshot(
  *
  * When loading a lab, Cisco IOS device configurations are replayed genuinely through
  * [com.mobiletracer.engine.cli.IosCliSession.replayConfigScript] so every interface, VLAN,
- * password, hostname, and L1 link state is reconstructed authentically.
+ * password, hostname, routing protocol, ACL/NAT/QoS/VPN policy, and L1 link state is reconstructed authentically.
  */
 object MtrLabSerializer {
 
@@ -91,6 +111,31 @@ object MtrLabSerializer {
     ): MtrLabDocument {
         val deviceSnapshots = engine.topology.devices.values.map { device ->
             when (device) {
+                is com.mobiletracer.engine.device.ServerDevice -> MtrDeviceSnapshot(
+                    id = device.id.value,
+                    hostname = device.hostname,
+                    deviceType = device.deviceType,
+                    canvasX = device.canvasX,
+                    canvasY = device.canvasY,
+                    poweredOn = device.poweredOn,
+                    pcIpv4Address = device.ipv4Address?.address?.toDottedDecimal(),
+                    pcSubnetMask = device.ipv4Address?.mask?.toDottedDecimal(),
+                    pcDefaultGateway = device.defaultGateway?.toDottedDecimal(),
+                    pcDnsServer = device.dnsServer?.toDottedDecimal(),
+                    serverDnsRecords = device.dnsRecords.mapValues { it.value.toDottedDecimal() },
+                    serverAaaUsers = device.aaaUsers.toMap(),
+                    serverTacacsKey = device.tacacsKey,
+                    serverRadiusKey = device.radiusKey,
+                    serverDhcpPools = device.dhcpEngine.pools.values.map { p ->
+                        MtrDhcpPoolSnapshot(
+                            name = p.name,
+                            network = p.network?.toDottedDecimal(),
+                            mask = p.mask?.toDottedDecimal(),
+                            defaultRouter = p.defaultRouter?.toDottedDecimal(),
+                            dnsServer = p.dnsServer?.toDottedDecimal()
+                        )
+                    }
+                )
                 is PcDevice -> MtrDeviceSnapshot(
                     id = device.id.value,
                     hostname = device.hostname,
@@ -100,7 +145,29 @@ object MtrLabSerializer {
                     poweredOn = device.poweredOn,
                     pcIpv4Address = device.ipv4Address?.address?.toDottedDecimal(),
                     pcSubnetMask = device.ipv4Address?.mask?.toDottedDecimal(),
-                    pcDefaultGateway = device.defaultGateway?.toDottedDecimal()
+                    pcDefaultGateway = device.defaultGateway?.toDottedDecimal(),
+                    pcDnsServer = device.dnsServer?.toDottedDecimal()
+                )
+                is com.mobiletracer.engine.device.AccessPointDevice -> MtrDeviceSnapshot(
+                    id = device.id.value,
+                    hostname = device.hostname,
+                    deviceType = device.deviceType,
+                    canvasX = device.canvasX,
+                    canvasY = device.canvasY,
+                    poweredOn = device.poweredOn,
+                    wirelessLightweightMode = device.isLightweightMode,
+                    wirelessWlans = device.wlanProfiles.values.toList()
+                )
+                is com.mobiletracer.engine.device.WlcDevice -> MtrDeviceSnapshot(
+                    id = device.id.value,
+                    hostname = device.hostname,
+                    deviceType = device.deviceType,
+                    canvasX = device.canvasX,
+                    canvasY = device.canvasY,
+                    poweredOn = device.poweredOn,
+                    wirelessWlans = device.wlans.values.toList(),
+                    wlcManagementIp = device.managementPort.ipAddress?.address?.toDottedDecimal(),
+                    wlcManagementMask = device.managementPort.ipAddress?.mask?.toDottedDecimal()
                 )
                 is CiscoIosDevice -> MtrDeviceSnapshot(
                     id = device.id.value,
@@ -111,6 +178,7 @@ object MtrLabSerializer {
                     poweredOn = device.poweredOn,
                     runningConfig = device.generateRunningConfig(),
                     startupConfig = device.startupConfig,
+                    rsaKeyModulusBits = device.rsaKeyModulusBits,
                     installedModules = device.hardwareSlots
                         .filterValues { it.installedModule != com.mobiletracer.engine.physical.HardwareModuleType.EMPTY }
                         .mapValues { it.value.installedModule }
@@ -224,7 +292,10 @@ object MtrLabSerializer {
                         val ip = Ipv4Address.parse(snap.pcIpv4Address)
                         val mask = SubnetMask.parse(snap.pcSubnetMask)
                         val gw = snap.pcDefaultGateway?.let { Ipv4Address.parse(it) }
-                        configureIpv4(Ipv4InterfaceAddress(ip, mask), gw)
+                        val dns = snap.pcDnsServer?.let { Ipv4Address.parse(it) }
+                        configureIpv4(Ipv4InterfaceAddress(ip, mask), gw, dns)
+                    } else if (snap.pcDnsServer != null) {
+                        dnsServer = Ipv4Address.parse(snap.pcDnsServer)
                     }
                 }
                 DeviceType.SERVER -> com.mobiletracer.engine.device.ServerDevice(
@@ -238,23 +309,45 @@ object MtrLabSerializer {
                         val ip = Ipv4Address.parse(snap.pcIpv4Address)
                         val mask = SubnetMask.parse(snap.pcSubnetMask)
                         val gw = snap.pcDefaultGateway?.let { Ipv4Address.parse(it) }
-                        configureIpv4(Ipv4InterfaceAddress(ip, mask), gw)
+                        val dns = snap.pcDnsServer?.let { Ipv4Address.parse(it) }
+                        configureIpv4(Ipv4InterfaceAddress(ip, mask), gw, dns)
+                    }
+                    snap.serverDnsRecords.forEach { (host, ip) -> addDnsRecord(host, ip) }
+                    snap.serverAaaUsers.forEach { (u, p) -> addAaaUser(u, p) }
+                    tacacsKey = snap.serverTacacsKey
+                    radiusKey = snap.serverRadiusKey
+                    snap.serverDhcpPools.forEach { p ->
+                        val pool = dhcpEngine.getOrCreatePool(p.name)
+                        if (p.network != null && p.mask != null) {
+                            pool.network = Ipv4Address.parse(p.network)
+                            pool.mask = SubnetMask.parse(p.mask)
+                        }
+                        pool.defaultRouter = p.defaultRouter?.let { Ipv4Address.parse(it) }
+                        pool.dnsServer = p.dnsServer?.let { Ipv4Address.parse(it) }
                     }
                 }
                 DeviceType.ACCESS_POINT -> com.mobiletracer.engine.device.AccessPointDevice(
                     id = deviceId,
                     hostname = snap.hostname,
                     macGenerator = macGenerator,
+                    isLightweightMode = snap.wirelessLightweightMode,
                     canvasX = snap.canvasX,
                     canvasY = snap.canvasY
-                )
+                ).apply {
+                    snap.wirelessWlans.forEach { wlanProfiles[it.ssid] = it }
+                }
                 DeviceType.WLC -> com.mobiletracer.engine.device.WlcDevice(
                     id = deviceId,
                     hostname = snap.hostname,
                     macGenerator = macGenerator,
+                    initialManagementIp = if (snap.wlcManagementIp != null && snap.wlcManagementMask != null) {
+                        Ipv4InterfaceAddress(Ipv4Address.parse(snap.wlcManagementIp), SubnetMask.parse(snap.wlcManagementMask))
+                    } else null,
                     canvasX = snap.canvasX,
                     canvasY = snap.canvasY
-                )
+                ).apply {
+                    snap.wirelessWlans.forEach { wlans[it.wlanId] = it }
+                }
                 else -> SwitchDevice(
                     id = deviceId,
                     hostname = snap.hostname,
@@ -277,6 +370,9 @@ object MtrLabSerializer {
             if (device is CiscoIosDevice) {
                 if (!snap.runningConfig.isNullOrBlank()) {
                     device.cli.replayConfigScript(snap.runningConfig)
+                }
+                if (snap.rsaKeyModulusBits != null) {
+                    device.rsaKeyModulusBits = snap.rsaKeyModulusBits
                 }
                 device.startupConfig = snap.startupConfig
             }

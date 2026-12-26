@@ -22,12 +22,14 @@ import com.mobiletracer.engine.l3.PolicyEngine
 import com.mobiletracer.engine.l3.QosEngine
 import com.mobiletracer.engine.l3.RouteProtocol
 import com.mobiletracer.engine.l3.RoutingTable
+import com.mobiletracer.engine.l3.TracertHop
 import com.mobiletracer.engine.l3.TunnelAndIpsecEngine
 import com.mobiletracer.engine.model.DeviceId
 import com.mobiletracer.engine.model.DeviceType
 import com.mobiletracer.engine.model.InterfaceName
 import com.mobiletracer.engine.model.InterfaceType
 import com.mobiletracer.engine.model.Ipv4Address
+import com.mobiletracer.engine.model.Ipv6Address
 import com.mobiletracer.engine.model.MacAddress
 import com.mobiletracer.engine.model.MacAddressGenerator
 import com.mobiletracer.engine.packet.AaaPayload
@@ -47,7 +49,10 @@ import com.mobiletracer.engine.packet.GrePacket
 import com.mobiletracer.engine.packet.HsrpPayload
 import com.mobiletracer.engine.packet.IcmpPacket
 import com.mobiletracer.engine.packet.IcmpType
+import com.mobiletracer.engine.packet.Icmpv6Packet
+import com.mobiletracer.engine.packet.Icmpv6Type
 import com.mobiletracer.engine.packet.Ipv4Packet
+import com.mobiletracer.engine.packet.Ipv6Packet
 import com.mobiletracer.engine.packet.L3Payload
 import com.mobiletracer.engine.packet.LldpPacket
 import com.mobiletracer.engine.packet.OsiLayer
@@ -618,6 +623,7 @@ open class RouterDevice(
         payloadBytes: Int = 72,
         timeoutMs: Long = 2_000L,
         intervalMs: Long = 200L,
+        ttl: Int = 255,
         vrfName: String = "default",
         onProbeComplete: (PingProbeResult) -> Unit = {},
         onSessionComplete: (PingSummary) -> Unit = {}
@@ -631,6 +637,7 @@ open class RouterDevice(
             payloadBytes = payloadBytes,
             timeoutMs = timeoutMs,
             intervalMs = intervalMs,
+            ttl = ttl,
             onProbeComplete = onProbeComplete,
             onSessionComplete = { summary ->
                 activePings.remove(sessionId)
@@ -645,6 +652,124 @@ open class RouterDevice(
             }
         }
         return session
+    }
+
+    /**
+     * Executes a genuine incrementing-TTL traceroute (`TTL = 1..maxHops`) from this Cisco router
+     * using real ICMP Echo Request probes and ICMP Time Exceeded / Echo Reply responses.
+     */
+    fun startTraceroute(
+        targetIp: Ipv4Address,
+        maxHops: Int = 15,
+        timeoutMs: Long = 1_000L,
+        vrfName: String = "default",
+        onHopComplete: (TracertHop) -> Unit = {},
+        onComplete: (List<TracertHop>) -> Unit = {}
+    ) {
+        val hops = mutableListOf<TracertHop>()
+        fun probeHop(currentTtl: Int) {
+            if (!poweredOn || currentTtl > maxHops) {
+                onComplete(hops.toList())
+                return
+            }
+            startPing(
+                targetIp = targetIp,
+                count = 1,
+                payloadBytes = 32,
+                timeoutMs = timeoutMs,
+                intervalMs = 0L,
+                ttl = currentTtl,
+                vrfName = vrfName,
+                onProbeComplete = { probe ->
+                    val hop = when (probe.status) {
+                        PingReplyStatus.SUCCESS -> TracertHop(currentTtl, probe.responderIp, probe.rttMs, reachedDestination = true, timedOut = false)
+                        PingReplyStatus.TTL_EXCEEDED -> TracertHop(currentTtl, probe.responderIp, probe.rttMs, reachedDestination = false, timedOut = false)
+                        PingReplyStatus.DESTINATION_UNREACHABLE -> TracertHop(currentTtl, probe.responderIp, probe.rttMs, reachedDestination = true, timedOut = false)
+                        PingReplyStatus.REQUEST_TIMED_OUT -> TracertHop(currentTtl, null, null, reachedDestination = false, timedOut = true)
+                    }
+                    hops.add(hop)
+                    onHopComplete(hop)
+                    if (hop.reachedDestination || currentTtl >= maxHops) {
+                        onComplete(hops.toList())
+                    } else {
+                        probeHop(currentTtl + 1)
+                    }
+                }
+            )
+        }
+        probeHop(1)
+    }
+
+    private data class PendingIpv6Ping(
+        val id: Int,
+        val targetIp: Ipv6Address,
+        val total: Int,
+        var received: Int = 0,
+        val results: MutableList<Boolean> = mutableListOf(),
+        val onComplete: (received: Int, total: Int) -> Unit
+    )
+
+    private val activeIpv6Pings = LinkedHashMap<Int, PendingIpv6Ping>()
+
+    /**
+     * Sends genuine IPv6 ICMPv6 Echo Requests over Ethernet (`EtherType.IPV6`) using real IPv6 RIB lookup.
+     */
+    fun startIpv6Ping(
+        targetIp: Ipv6Address,
+        count: Int = 5,
+        timeoutMs: Long = 1_500L,
+        onComplete: (received: Int, total: Int) -> Unit = { _, _ -> }
+    ) {
+        val sim = requireNotNull(engine) { "Router ${id.value} is not attached to a SimulationEngine" }
+        val pid = pingIdCounter.getAndIncrement()
+        val session = PendingIpv6Ping(id = pid, targetIp = targetIp, total = count, onComplete = onComplete)
+        activeIpv6Pings[pid] = session
+
+        for (seq in 1..count) {
+            sim.scheduleTimer(id, "rping6-$pid-$seq", (seq - 1).toLong() * 150L) {
+                if (!poweredOn || !activeIpv6Pings.containsKey(pid)) return@scheduleTimer
+                val localHit = _interfaces.values.firstOrNull {
+                    it.isUpUp && (it.ipv6Address?.address == targetIp || it.linkLocalIpv6 == targetIp)
+                }
+                if (localHit != null) {
+                    session.received++
+                    session.results.add(true)
+                    if (session.results.size >= session.total) {
+                        activeIpv6Pings.remove(pid)
+                        session.onComplete(session.received, session.total)
+                    }
+                    return@scheduleTimer
+                }
+                val route = routingTable.lookupIpv6(targetIp, connectedIpv6Routes())
+                val egress = route?.egressInterface?.let { _interfaces[it] }
+                val srcV6 = egress?.ipv6Address?.address ?: egress?.linkLocalIpv6
+                if (route == null || egress == null || !egress.isUpUp || srcV6 == null) {
+                    session.results.add(false)
+                    if (session.results.size >= session.total) {
+                        activeIpv6Pings.remove(pid)
+                        session.onComplete(session.received, session.total)
+                    }
+                    return@scheduleTimer
+                }
+                val pkt = Ipv6Packet(
+                    srcIp = srcV6,
+                    dstIp = targetIp,
+                    hopLimit = 64,
+                    icmpv6Payload = Icmpv6Packet(type = Icmpv6Type.ECHO_REQUEST, identifier = pid, sequence = seq)
+                )
+                val frame = EthernetFrame(srcMac = egress.macAddress, dstMac = MacAddress.BROADCAST, payload = pkt)
+                transmitViaLogicalOrPhysical(egress.name, frame, "ICMPv6 Echo Request -> ${targetIp.toCompressedString()}")
+                sim.scheduleTimer(id, "rping6-$pid-to-$seq", timeoutMs) {
+                    if (activeIpv6Pings.containsKey(pid) && session.results.size < seq) {
+                        session.results.add(false)
+                        if (session.results.size >= session.total) {
+                            activeIpv6Pings.remove(pid)
+                            session.onComplete(session.received, session.total)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun sendPingProbe(engine: SimulationEngine, session: PingSession, sequence: Int, vrfName: String) {
@@ -685,7 +810,7 @@ open class RouterDevice(
         val ipv4 = Ipv4Packet(
             srcIp = egress.ipAddress!!.address,
             dstIp = session.targetIp,
-            ttl = 255,
+            ttl = session.ttl,
             identification = ipIdCounter.getAndIncrement(),
             payload = icmp
         )
@@ -755,8 +880,116 @@ open class RouterDevice(
         when (val payload = frame.payload) {
             is ArpPacket -> handleIncomingArp(engine, logicalIface, payload)
             is Ipv4Packet -> handleIpv4(engine, logicalIface, frame, payload)
+            is Ipv6Packet -> handleIpv6(engine, logicalIface, frame, payload)
             else -> Unit
         }
+    }
+
+    private fun handleIpv6(
+        engine: SimulationEngine,
+        ingress: NetworkInterface,
+        frame: EthernetFrame,
+        packet: Ipv6Packet
+    ) {
+        val localMatch = _interfaces.values.firstOrNull {
+            it.isUpUp && (it.ipv6Address?.address == packet.dstIp || it.linkLocalIpv6 == packet.dstIp)
+        }
+        if (localMatch != null) {
+            engine.recordTrace(
+                deviceId = id,
+                interfaceName = ingress.name,
+                linkId = ingress.connectedLinkId,
+                action = PacketTraceAction.DELIVERED_LOCAL,
+                layer = OsiLayer.LAYER_3_NETWORK,
+                summary = "Delivered ${packet.protocolTag} to router (${packet.dstIp.toCompressedString()})",
+                frame = frame
+            )
+            val icmp6 = packet.icmpv6Payload ?: return
+            when (icmp6.type) {
+                Icmpv6Type.ECHO_REQUEST -> {
+                    val route = routingTable.lookupIpv6(packet.srcIp, connectedIpv6Routes())
+                    val egress = route?.egressInterface?.let { _interfaces[it] } ?: ingress
+                    val replyPkt = Ipv6Packet(
+                        srcIp = packet.dstIp,
+                        dstIp = packet.srcIp,
+                        hopLimit = 64,
+                        icmpv6Payload = Icmpv6Packet(
+                            type = Icmpv6Type.ECHO_REPLY,
+                            identifier = icmp6.identifier,
+                            sequence = icmp6.sequence,
+                            payloadBytes = icmp6.payloadBytes
+                        )
+                    )
+                    val outFrame = EthernetFrame(srcMac = egress.macAddress, dstMac = MacAddress.BROADCAST, payload = replyPkt)
+                    transmitViaLogicalOrPhysical(egress.name, outFrame, "ICMPv6 Echo Reply -> ${packet.srcIp.toCompressedString()}")
+                }
+                Icmpv6Type.ECHO_REPLY -> {
+                    val sess = activeIpv6Pings[icmp6.identifier] ?: return
+                    sess.received++
+                    sess.results.add(true)
+                    if (sess.results.size >= sess.total) {
+                        activeIpv6Pings.remove(icmp6.identifier)
+                        sess.onComplete(sess.received, sess.total)
+                    }
+                }
+                else -> Unit
+            }
+            return
+        }
+
+        if (!ipv6UnicastRouting) {
+            engine.recordTrace(
+                deviceId = id,
+                interfaceName = ingress.name,
+                linkId = ingress.connectedLinkId,
+                action = PacketTraceAction.DROPPED,
+                layer = OsiLayer.LAYER_3_NETWORK,
+                summary = "Dropped IPv6 packet: 'ipv6 unicast-routing' not enabled",
+                frame = frame
+            )
+            return
+        }
+
+        val dec = packet.decrementHopLimit()
+        if (dec.hopLimit <= 0) {
+            engine.recordTrace(
+                deviceId = id,
+                interfaceName = ingress.name,
+                linkId = ingress.connectedLinkId,
+                action = PacketTraceAction.DROPPED,
+                layer = OsiLayer.LAYER_3_NETWORK,
+                summary = "Dropped IPv6 packet: Hop Limit expired",
+                frame = frame
+            )
+            return
+        }
+
+        val route = routingTable.lookupIpv6(dec.dstIp, connectedIpv6Routes())
+        val egress = route?.egressInterface?.let { _interfaces[it] }
+        if (route == null || egress == null || !egress.isUpUp) {
+            engine.recordTrace(
+                deviceId = id,
+                interfaceName = ingress.name,
+                linkId = ingress.connectedLinkId,
+                action = PacketTraceAction.DROPPED,
+                layer = OsiLayer.LAYER_3_NETWORK,
+                summary = "No IPv6 route to ${dec.dstIp.toCompressedString()}",
+                frame = frame
+            )
+            return
+        }
+
+        engine.recordTrace(
+            deviceId = id,
+            interfaceName = egress.name,
+            linkId = egress.connectedLinkId,
+            action = PacketTraceAction.FORWARDED,
+            layer = OsiLayer.LAYER_3_NETWORK,
+            summary = "Routed IPv6 ${dec.srcIp.toCompressedString()} -> ${dec.dstIp.toCompressedString()} via ${egress.name.shortName} (HopLimit=${dec.hopLimit})",
+            frame = frame
+        )
+        val outFrame = EthernetFrame(srcMac = egress.macAddress, dstMac = MacAddress.BROADCAST, payload = dec)
+        transmitViaLogicalOrPhysical(egress.name, outFrame, "IPv6 forward out ${egress.name.shortName}")
     }
 
     private fun handleIncomingArp(engine: SimulationEngine, logicalIface: NetworkInterface, arp: ArpPacket) {
@@ -1262,7 +1495,28 @@ open class RouterDevice(
                     PingProbeResult(icmp.sequence, PingReplyStatus.SUCCESS, ipv4.srcIp, icmp.payloadBytes, rtt, ipv4.ttl)
                 )
             }
-            else -> Unit
+            IcmpType.TIME_EXCEEDED, IcmpType.DESTINATION_UNREACHABLE -> {
+                val status = if (icmp.type == IcmpType.TIME_EXCEEDED) {
+                    PingReplyStatus.TTL_EXCEEDED
+                } else {
+                    PingReplyStatus.DESTINATION_UNREACHABLE
+                }
+                val embeddedDst = icmp.embeddedHeader?.dstIp
+                val targetSession = activePings.values.firstOrNull {
+                    embeddedDst == null || it.targetIp == embeddedDst
+                } ?: return
+                val pending = targetSession.inFlight.values.firstOrNull() ?: return
+                val rtt = (engine.currentTimeMs - pending.sentAtMs).coerceAtLeast(0L)
+                targetSession.recordProbeResult(
+                    PingProbeResult(
+                        sequence = pending.sequence,
+                        status = status,
+                        responderIp = ipv4.srcIp,
+                        rttMs = rtt,
+                        ttl = ipv4.ttl
+                    )
+                )
+            }
         }
     }
 
@@ -1314,22 +1568,135 @@ open class RouterDevice(
             val adSuffix = if (st.adminDistance != 1) " ${st.adminDistance}" else ""
             builder.appendLine("ip route $vrfStr${st.network} ${st.mask} $nh$adSuffix")
         }
+        for (st6 in routingTable.staticIpv6Routes) {
+            val target = st6.nextHop?.toCompressedString() ?: st6.egressInterface?.canonical ?: ""
+            val adSuffix = if (st6.adminDistance != 1) " ${st6.adminDistance}" else ""
+            builder.appendLine("ipv6 route ${st6.prefix} $target$adSuffix")
+        }
+        // Prefix-lists
+        for (pl in policyEngine.prefixLists.values) {
+            for (e in pl.entries.sortedBy { it.sequence }) {
+                val geStr = e.ge?.let { " ge $it" } ?: ""
+                val leStr = e.le?.let { " le $it" } ?: ""
+                builder.appendLine("ip prefix-list ${pl.name} seq ${e.sequence} ${e.action.name.lowercase()} ${e.network}/${e.prefixLength}$geStr$leStr")
+            }
+        }
+        // Access-lists (emitted before route-maps / class-maps / crypto maps that reference them)
+        for (acl in aclEngine.accessLists.values) {
+            val kind = if (acl.type == com.mobiletracer.engine.l3.AclType.STANDARD) "standard" else "extended"
+            builder.appendLine("ip access-list $kind ${acl.name}")
+            for (e in acl.entries.sortedBy { it.sequence }) {
+                builder.appendLine(" ${e.formatCiscoLine(acl.type == com.mobiletracer.engine.l3.AclType.STANDARD).trim()}")
+            }
+        }
+        // Route-maps
+        for (rm in policyEngine.routeMaps.values) {
+            for (cl in rm.clauses.values.sortedBy { it.sequence }) {
+                builder.appendLine("route-map ${rm.name} ${cl.action.name.lowercase()} ${cl.sequence}")
+                for (a in cl.matchAclNames) builder.appendLine(" match ip address $a")
+                for (p in cl.matchPrefixLists) builder.appendLine(" match ip address prefix-list $p")
+                for (t in cl.matchTags) builder.appendLine(" match tag $t")
+                cl.setLocalPreference?.let { builder.appendLine(" set local-preference $it") }
+                cl.setWeight?.let { builder.appendLine(" set weight $it") }
+                cl.setMetric?.let { builder.appendLine(" set metric $it") }
+                cl.setMetricType?.let { builder.appendLine(" set metric-type type-$it") }
+                if (cl.setAsPathPrepend.isNotEmpty()) {
+                    builder.appendLine(" set as-path prepend ${cl.setAsPathPrepend.joinToString(" ")}")
+                }
+                cl.setTag?.let { builder.appendLine(" set tag $it") }
+                cl.setIpNextHop?.let { builder.appendLine(" set ip next-hop $it") }
+            }
+        }
+        // QoS MQC class-maps & policy-maps
+        for (cm in qosEngine.classMaps.values) {
+            val matchType = if (cm.matchAll) "match-all" else "match-any"
+            builder.appendLine("class-map $matchType ${cm.name}")
+            for (a in cm.matchAclNames) builder.appendLine(" match access-group name $a")
+            for (d in cm.matchDscpValues) builder.appendLine(" match ip dscp $d")
+            for (p in cm.matchProtocols) builder.appendLine(" match protocol $p")
+        }
+        for (pm in qosEngine.policyMaps.values) {
+            builder.appendLine("policy-map ${pm.name}")
+            for (cl in pm.classes.values) {
+                builder.appendLine(" class ${cl.className}")
+                cl.setDscp?.let { builder.appendLine("  set ip dscp $it") }
+                cl.priorityKbps?.let { builder.appendLine("  priority $it") }
+                cl.bandwidthKbps?.let { builder.appendLine("  bandwidth $it") }
+                cl.policeBps?.let { builder.appendLine("  police $it") }
+                cl.shapeAverageBps?.let { builder.appendLine("  shape average $it") }
+            }
+        }
+        // IPsec / ISAKMP crypto policies, keys, transform-sets, crypto maps
+        for (pol in tunnelIpsecEngine.isakmpPolicies.values.sortedBy { it.priority }) {
+            builder.appendLine("crypto isakmp policy ${pol.priority}")
+            builder.appendLine(" encryption ${pol.encryption}")
+            builder.appendLine(" hash ${pol.hash}")
+            builder.appendLine(" authentication ${pol.authMethod}")
+            builder.appendLine(" group ${pol.dhGroup}")
+        }
+        for ((peerIp, key) in tunnelIpsecEngine.isakmpKeys) {
+            builder.appendLine("crypto isakmp key $key address $peerIp")
+        }
+        for (ts in tunnelIpsecEngine.transformSets.values) {
+            builder.appendLine("crypto ipsec transform-set ${ts.name} ${ts.espEncryption} ${ts.espAuth}")
+        }
+        for ((mapName, entries) in tunnelIpsecEngine.cryptoMaps) {
+            for (entry in entries.values.sortedBy { it.sequence }) {
+                builder.appendLine("crypto map $mapName ${entry.sequence} ipsec-isakmp")
+                entry.peerIp?.let { builder.appendLine(" set peer $it") }
+                entry.transformSetName?.let { builder.appendLine(" set transform-set $it") }
+                entry.matchAclName?.let { builder.appendLine(" match address $it") }
+            }
+        }
         if (ospfEngine.enabled) {
             builder.appendLine("!")
             builder.appendLine("router ospf ${ospfEngine.processId}")
             ospfEngine.configuredRouterId?.let { builder.appendLine(" router-id $it") }
             for (p in ospfEngine.passiveInterfaces) builder.appendLine(" passive-interface ${p.canonical}")
             for (n in ospfEngine.networks) builder.appendLine(" network ${n.network} ${n.wildcard} area ${n.areaId}")
+            for ((areaId, areaType) in ospfEngine.areaTypes) {
+                when (areaType) {
+                    com.mobiletracer.engine.l3.OspfAreaType.STUB -> builder.appendLine(" area $areaId stub")
+                    com.mobiletracer.engine.l3.OspfAreaType.TOTALLY_STUBBY -> builder.appendLine(" area $areaId stub no-summary")
+                    com.mobiletracer.engine.l3.OspfAreaType.NSSA -> builder.appendLine(" area $areaId nssa")
+                    com.mobiletracer.engine.l3.OspfAreaType.NORMAL -> Unit
+                }
+            }
             for ((areaId, peers) in ospfEngine.virtualLinkPeers) {
                 for (peer in peers) builder.appendLine(" area $areaId virtual-link $peer")
+            }
+            for (dl in policyEngine.distributeLists.filter { it.protocol == "ospf" }) {
+                if (dl.prefixListName != null) {
+                    builder.appendLine(" distribute-list prefix ${dl.prefixListName} ${dl.direction}")
+                } else if (dl.aclName != null) {
+                    builder.appendLine(" distribute-list ${dl.aclName} ${dl.direction}")
+                }
+            }
+            for (rule in redistributionRules.filter { it.targetProtocol == "ospf" }) {
+                val rm = rule.routeMapName?.let { " route-map $it" } ?: ""
+                val src = if (rule.sourceProtocol == "eigrp") "eigrp ${eigrpEngine.asn}" else rule.sourceProtocol
+                builder.appendLine(" redistribute $src subnets$rm")
             }
         }
         if (eigrpEngine.enabled) {
             builder.appendLine("!")
             builder.appendLine("router eigrp ${eigrpEngine.asn}")
+            if (!eigrpEngine.autoSummary) builder.appendLine(" no auto-summary")
             if (eigrpEngine.variance > 1) builder.appendLine(" variance ${eigrpEngine.variance}")
             for (p in eigrpEngine.passiveInterfaces) builder.appendLine(" passive-interface ${p.canonical}")
             for (n in eigrpEngine.networks) builder.appendLine(" network ${n.network} ${n.wildcard}")
+            for (dl in policyEngine.distributeLists.filter { it.protocol == "eigrp" }) {
+                if (dl.prefixListName != null) {
+                    builder.appendLine(" distribute-list prefix ${dl.prefixListName} ${dl.direction}")
+                } else if (dl.aclName != null) {
+                    builder.appendLine(" distribute-list ${dl.aclName} ${dl.direction}")
+                }
+            }
+            for (rule in redistributionRules.filter { it.targetProtocol == "eigrp" }) {
+                val rm = rule.routeMapName?.let { " route-map $it" } ?: ""
+                val src = if (rule.sourceProtocol == "ospf") "ospf ${ospfEngine.processId}" else rule.sourceProtocol
+                builder.appendLine(" redistribute $src metric ${rule.seedBandwidthKbps} ${rule.seedDelayTensUsec} 255 1 1500$rm")
+            }
         }
         if (bgpEngine.enabled) {
             builder.appendLine("!")
@@ -1338,10 +1705,32 @@ open class RouterDevice(
             for ((net, mask) in bgpEngine.originatedNetworks) {
                 builder.appendLine(" network $net mask $mask")
             }
+            for (pg in bgpEngine.peerGroups.values) {
+                builder.appendLine(" neighbor ${pg.name} peer-group")
+                pg.remoteAs?.let { builder.appendLine(" neighbor ${pg.name} remote-as $it") }
+                pg.updateSource?.let { builder.appendLine(" neighbor ${pg.name} update-source ${it.canonical}") }
+                if (pg.nextHopSelf) builder.appendLine(" neighbor ${pg.name} next-hop-self")
+                if (pg.routeReflectorClient) builder.appendLine(" neighbor ${pg.name} route-reflector-client")
+                pg.routeMapIn?.let { builder.appendLine(" neighbor ${pg.name} route-map $it in") }
+                pg.routeMapOut?.let { builder.appendLine(" neighbor ${pg.name} route-map $it out") }
+            }
             for (n in bgpEngine.neighbors.values) {
-                if (n.remoteAs > 0) builder.appendLine(" neighbor ${n.peerIp} remote-as ${n.remoteAs}")
+                if (n.peerGroupName != null) {
+                    builder.appendLine(" neighbor ${n.peerIp} peer-group ${n.peerGroupName}")
+                } else if (n.remoteAs > 0) {
+                    builder.appendLine(" neighbor ${n.peerIp} remote-as ${n.remoteAs}")
+                }
+                n.updateSource?.let { builder.appendLine(" neighbor ${n.peerIp} update-source ${it.canonical}") }
                 if (n.nextHopSelf) builder.appendLine(" neighbor ${n.peerIp} next-hop-self")
                 if (n.routeReflectorClient) builder.appendLine(" neighbor ${n.peerIp} route-reflector-client")
+                if (n.weight != 0) builder.appendLine(" neighbor ${n.peerIp} weight ${n.weight}")
+                n.routeMapIn?.let { builder.appendLine(" neighbor ${n.peerIp} route-map $it in") }
+                n.routeMapOut?.let { builder.appendLine(" neighbor ${n.peerIp} route-map $it out") }
+            }
+            for (rule in redistributionRules.filter { it.targetProtocol == "bgp" }) {
+                val rm = rule.routeMapName?.let { " route-map $it" } ?: ""
+                val src = if (rule.sourceProtocol == "ospf") "ospf ${ospfEngine.processId}" else rule.sourceProtocol
+                builder.appendLine(" redistribute $src$rm")
             }
         }
         for (s in natEngine.staticRules) {
@@ -1358,17 +1747,13 @@ open class RouterDevice(
                 builder.appendLine("ip nat inside source list ${d.aclName} pool ${d.poolName}$ov")
             }
         }
-        for (acl in aclEngine.accessLists.values) {
-            val kind = if (acl.type == com.mobiletracer.engine.l3.AclType.STANDARD) "standard" else "extended"
-            builder.appendLine("ip access-list $kind ${acl.name}")
-            for (e in acl.entries.sortedBy { it.sequence }) {
-                builder.appendLine(" ${e.formatCiscoLine(acl.type == com.mobiletracer.engine.l3.AclType.STANDARD).trim()}")
-            }
-        }
+    }
+
+    override fun appendDeviceSpecificPreIpInterfaceConfig(builder: StringBuilder, iface: NetworkInterface) {
+        if (iface.vrfName != "default") builder.appendLine(" ip vrf forwarding ${iface.vrfName}")
     }
 
     override fun appendDeviceSpecificInterfaceConfig(builder: StringBuilder, iface: NetworkInterface) {
-        if (iface.vrfName != "default") builder.appendLine(" ip vrf forwarding ${iface.vrfName}")
         if (iface.ipv6Address != null) builder.appendLine(" ipv6 address ${iface.ipv6Address}")
         tunnelIpsecEngine.greTunnels[iface.name]?.let { tun ->
             tun.sourceInterface?.let { builder.appendLine(" tunnel source ${it.canonical}") }

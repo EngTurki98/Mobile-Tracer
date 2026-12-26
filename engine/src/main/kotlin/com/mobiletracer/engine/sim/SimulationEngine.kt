@@ -20,6 +20,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.PriorityQueue
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Deterministic discrete-event simulation kernel.
@@ -47,9 +49,16 @@ class SimulationEngine(
     }
 
     private val lock = Any()
+    private val dispatchLock = ReentrantLock()
     private val eventQueue = PriorityQueue<ScheduledEvent>()
     private val sequenceCounter = AtomicLong(0L)
     private val traceCounter = AtomicLong(0L)
+
+    /**
+     * Executes [block] while holding the engine's exclusive dispatch lock so CLI mutations,
+     * topology edits, and Auto-Grader probes never race with the realtime simulation loop.
+     */
+    fun <T> withEngineLock(block: () -> T): T = dispatchLock.withLock(block)
 
     private var _currentTimeMs: Long = 0L
     private var _mode: SimMode = initialMode
@@ -168,9 +177,9 @@ class SimulationEngine(
      * Executes the single earliest non-cancelled event in the queue and advances [currentTimeMs] to it.
      * Returns the executed [SimEvent], or `null` if the queue is empty.
      */
-    fun stepNextEvent(): SimEvent? {
+    fun stepNextEvent(): SimEvent? = dispatchLock.withLock {
         val next = synchronized(lock) {
-            val popped = pollNextValidLocked() ?: return null
+            val popped = pollNextValidLocked() ?: return@withLock null
             _currentTimeMs = popped.executeAtMs
             _processedEventCount++
             publishSnapshotLocked()
@@ -178,7 +187,7 @@ class SimulationEngine(
         }
         dispatchEvent(next.event)
         synchronized(lock) { publishSnapshotLocked() }
-        return next.event
+        next.event
     }
 
     /**
@@ -187,7 +196,7 @@ class SimulationEngine(
      *
      * Returns the number of events executed.
      */
-    fun advanceTo(targetTimeMs: Long): Int {
+    fun advanceTo(targetTimeMs: Long): Int = dispatchLock.withLock {
         var executed = 0
         while (true) {
             val next = synchronized(lock) {
@@ -197,7 +206,7 @@ class SimulationEngine(
                         _currentTimeMs = targetTimeMs
                         publishSnapshotLocked()
                     }
-                    return executed
+                    return@withLock executed
                 }
                 val popped = eventQueue.poll()
                 _currentTimeMs = popped.executeAtMs
@@ -207,6 +216,7 @@ class SimulationEngine(
             dispatchEvent(next.event)
             executed++
         }
+        executed
     }
 
     /**
@@ -221,14 +231,14 @@ class SimulationEngine(
      * Drains events until either the event queue is empty, [maxTimeMs] is exceeded,
      * or [maxEvents] events have been processed.
      */
-    fun runUntilIdle(maxTimeMs: Long = Long.MAX_VALUE, maxEvents: Int = 100_000): Int {
+    fun runUntilIdle(maxTimeMs: Long = Long.MAX_VALUE, maxEvents: Int = 100_000): Int = dispatchLock.withLock {
         var executed = 0
         while (executed < maxEvents) {
             val next = synchronized(lock) {
                 val peeked = peekNextValidLocked()
                 if (peeked == null || peeked.executeAtMs > maxTimeMs) {
                     publishSnapshotLocked()
-                    return executed
+                    return@withLock executed
                 }
                 val popped = eventQueue.poll()
                 _currentTimeMs = popped.executeAtMs
@@ -239,7 +249,7 @@ class SimulationEngine(
             executed++
         }
         synchronized(lock) { publishSnapshotLocked() }
-        return executed
+        executed
     }
 
     /**

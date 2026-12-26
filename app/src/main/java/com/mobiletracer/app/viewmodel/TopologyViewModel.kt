@@ -104,6 +104,11 @@ data class PcDesktopUiState(
     val ipv4Text: String,
     val maskText: String,
     val gatewayText: String,
+    val dnsText: String = "",
+    val isServer: Boolean = false,
+    val dnsRecords: Map<String, String> = emptyMap(),
+    val aaaUsers: Map<String, String> = emptyMap(),
+    val tacacsKey: String = "",
     val ipError: String? = null,
     val ipSavedMessage: String? = null,
     val cmdInput: String = "",
@@ -130,6 +135,8 @@ data class WorkspaceUiState(
     val devices: List<DeviceNodeUi> = emptyList(),
     val links: List<LinkUi> = emptyList(),
     val selectedDeviceId: DeviceId? = null,
+    val selectedLinkForInspect: LinkUi? = null,
+    val fitTriggerVersion: Int = 0,
     val openSheetDeviceId: DeviceId? = null,
     val activeTool: WorkspaceTool = WorkspaceTool.SELECT_MOVE,
     val cableDraft: CableDraftState = CableDraftState(),
@@ -389,6 +396,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 activeGuidedLabId = guidedLabId,
                 activeLabGrade = null,
                 selectedDeviceId = null,
+                selectedLinkForInspect = null,
+                fitTriggerVersion = current.fitTriggerVersion + 1,
                 openSheetDeviceId = null,
                 activeTool = WorkspaceTool.SELECT_MOVE,
                 cableDraft = CableDraftState(),
@@ -417,39 +426,60 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     fun addDevice(type: DeviceType, worldX: Float, worldY: Float) {
         viewModelScope.launch(Dispatchers.Default) {
-            val snappedX = snapCoordinate(worldX)
-            val snappedY = snapCoordinate(worldY)
-            val prefix = when (type) {
-                DeviceType.ROUTER -> "R"
-                DeviceType.SWITCH_L3 -> "MLS"
-                DeviceType.SWITCH_L2 -> "SW"
-                DeviceType.SERVER -> "SRV"
-                DeviceType.ACCESS_POINT -> "AP"
-                DeviceType.WLC -> "WLC"
-                else -> "PC"
-            }
-            var idx = 1
-            while (engine.topology.getDevice(DeviceId("$prefix$idx")) != null) {
-                idx++
-            }
-            val id = DeviceId("$prefix$idx")
-            val device: NetworkDevice = when (type) {
-                DeviceType.ROUTER -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                DeviceType.SWITCH_L2 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                DeviceType.SERVER -> ServerDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                DeviceType.ACCESS_POINT -> AccessPointDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                DeviceType.WLC -> WlcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                else -> PcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-            }
-            engine.topology.addDevice(device)
-            _uiState.update {
-                it.copy(
-                    selectedDeviceId = id,
-                    statusBanner = "Added ${type.displayName} ${id.value}"
+            engine.withEngineLock {
+                var targetX = snapCoordinate(worldX)
+                var targetY = snapCoordinate(worldY)
+                // Gently spiral outward if another device already occupies this spot so nodes never stack!
+                val offsets = listOf(
+                    0f to 0f, 120f to 0f, -120f to 0f, 0f to 120f, 0f to -120f,
+                    120f to 120f, -120f to 120f, 120f to -120f, -120f to -120f,
+                    240f to 0f, 0f to 240f
                 )
+                for ((dx, dy) in offsets) {
+                    val cx = snapCoordinate(worldX + dx)
+                    val cy = snapCoordinate(worldY + dy)
+                    val collides = engine.topology.devices.values.any { dev ->
+                        kotlin.math.hypot(dev.canvasX - cx, dev.canvasY - cy) < 76f
+                    }
+                    if (!collides) {
+                        targetX = cx
+                        targetY = cy
+                        break
+                    }
+                }
+
+                val prefix = when (type) {
+                    DeviceType.ROUTER -> "R"
+                    DeviceType.SWITCH_L3 -> "MLS"
+                    DeviceType.SWITCH_L2 -> "SW"
+                    DeviceType.SERVER -> "SRV"
+                    DeviceType.ACCESS_POINT -> "AP"
+                    DeviceType.WLC -> "WLC"
+                    else -> "PC"
+                }
+                var idx = 1
+                while (engine.topology.getDevice(DeviceId("$prefix$idx")) != null) {
+                    idx++
+                }
+                val id = DeviceId("$prefix$idx")
+                val device: NetworkDevice = when (type) {
+                    DeviceType.ROUTER -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    DeviceType.SWITCH_L2 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    DeviceType.SERVER -> ServerDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    DeviceType.ACCESS_POINT -> AccessPointDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    DeviceType.WLC -> WlcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                    else -> PcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = targetX, canvasY = targetY)
+                }
+                engine.topology.addDevice(device)
+                _uiState.update {
+                    it.copy(
+                        selectedDeviceId = id,
+                        statusBanner = "Added ${type.displayName} ${id.value} — drag to position or tap Cable/CLI below"
+                    )
+                }
+                publishTopologyState()
             }
-            publishTopologyState()
         }
     }
 
@@ -462,42 +492,81 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteDevice(deviceId: DeviceId) {
         viewModelScope.launch(Dispatchers.Default) {
-            engine.topology.removeDevice(deviceId)
-            iosScrollbacks.remove(deviceId)
-            iosInputBuffers.remove(deviceId)
-            pcPrompts.remove(deviceId)
-            pcScrollbacks.remove(deviceId)
-            _uiState.update { state ->
-                val clearSelection = state.selectedDeviceId == deviceId
-                val clearSheet = state.openSheetDeviceId == deviceId
-                state.copy(
-                    selectedDeviceId = if (clearSelection) null else state.selectedDeviceId,
-                    openSheetDeviceId = if (clearSheet) null else state.openSheetDeviceId,
-                    iosTerminal = if (clearSheet) null else state.iosTerminal,
-                    pcDesktop = if (clearSheet) null else state.pcDesktop,
-                    statusBanner = "Removed device ${deviceId.value}"
-                )
+            engine.withEngineLock {
+                engine.topology.removeDevice(deviceId)
+                iosScrollbacks.remove(deviceId)
+                iosInputBuffers.remove(deviceId)
+                pcPrompts.remove(deviceId)
+                pcScrollbacks.remove(deviceId)
+                _uiState.update { state ->
+                    val clearSelection = state.selectedDeviceId == deviceId
+                    val clearSheet = state.openSheetDeviceId == deviceId
+                    state.copy(
+                        selectedDeviceId = if (clearSelection) null else state.selectedDeviceId,
+                        openSheetDeviceId = if (clearSheet) null else state.openSheetDeviceId,
+                        iosTerminal = if (clearSheet) null else state.iosTerminal,
+                        pcDesktop = if (clearSheet) null else state.pcDesktop,
+                        statusBanner = "Removed device ${deviceId.value}"
+                    )
+                }
+                publishTopologyState()
             }
-            publishTopologyState()
         }
     }
 
     fun disconnectLink(linkId: LinkId) {
         viewModelScope.launch(Dispatchers.Default) {
-            engine.topology.disconnect(linkId)
-            _uiState.update { it.copy(statusBanner = "Disconnected cable ${linkId.value}") }
-            publishTopologyState()
+            engine.withEngineLock {
+                engine.topology.disconnect(linkId)
+                _uiState.update {
+                    it.copy(
+                        selectedLinkForInspect = null,
+                        statusBanner = "Disconnected cable ${linkId.value}"
+                    )
+                }
+                publishTopologyState()
+            }
+        }
+    }
+
+    fun onLinkTapped(link: LinkUi) {
+        _uiState.update { it.copy(selectedLinkForInspect = link) }
+    }
+
+    fun dismissLinkInspector() {
+        _uiState.update { it.copy(selectedLinkForInspect = null) }
+    }
+
+    fun quickCableFromSelected(deviceId: DeviceId) {
+        _uiState.update {
+            it.copy(
+                activeTool = WorkspaceTool.CABLE,
+                cableDraft = CableDraftState(cableType = CableType.AUTO)
+            )
+        }
+        handleCableDeviceTap(deviceId)
+    }
+
+    fun cancelActiveCableDraft() {
+        _uiState.update {
+            it.copy(
+                activeTool = WorkspaceTool.SELECT_MOVE,
+                cableDraft = CableDraftState(cableType = it.cableDraft.cableType),
+                statusBanner = null
+            )
         }
     }
 
     fun toggleDevicePower(deviceId: DeviceId) {
         viewModelScope.launch(Dispatchers.Default) {
-            val device = engine.topology.getDevice(deviceId) ?: return@launch
-            if (device.poweredOn) device.powerOff() else device.powerOn()
-            _uiState.update {
-                it.copy(statusBanner = "${device.hostname} powered ${if (device.poweredOn) "ON" else "OFF"}")
+            engine.withEngineLock {
+                val device = engine.topology.getDevice(deviceId) ?: return@withEngineLock
+                if (device.poweredOn) device.powerOff() else device.powerOn()
+                _uiState.update {
+                    it.copy(statusBanner = "${device.hostname} powered ${if (device.poweredOn) "ON" else "OFF"}")
+                }
+                publishTopologyState()
             }
-            publishTopologyState()
         }
     }
 
@@ -525,8 +594,13 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             handleSimplePduDeviceTap(deviceId)
             return
         }
-        _uiState.update { it.copy(selectedDeviceId = deviceId) }
-        openDeviceConsole(deviceId)
+        // 1st tap selects the device and surfaces SelectedDeviceActionBar (CLI, Cable, Rack, Power, Delete).
+        // 2nd tap on the already-selected device (or if a console is already open) immediately opens its console!
+        if (state.selectedDeviceId == deviceId || state.openSheetDeviceId != null) {
+            openDeviceConsole(deviceId)
+        } else {
+            _uiState.update { it.copy(selectedDeviceId = deviceId) }
+        }
     }
 
     private fun handleSimplePduDeviceTap(deviceId: DeviceId) {
@@ -774,21 +848,23 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     fun submitIosCommand(deviceId: DeviceId, explicitCommand: String? = null) {
         viewModelScope.launch(Dispatchers.Default) {
-            val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@launch
-            val cmd = explicitCommand ?: iosInputBuffers[deviceId].orEmpty()
-            val promptBefore = device.cli.prompt
-            val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
+            engine.withEngineLock {
+                val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@withEngineLock
+                val cmd = explicitCommand ?: iosInputBuffers[deviceId].orEmpty()
+                val promptBefore = device.cli.prompt
+                val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
 
-            scrollback.add("$promptBefore$cmd")
-            val result = device.cli.execute(cmd)
-            if (result.output.isNotEmpty()) {
-                scrollback.addAll(result.output.lines())
+                scrollback.add("$promptBefore$cmd")
+                val result = device.cli.execute(cmd)
+                if (result.output.isNotEmpty()) {
+                    scrollback.addAll(result.output.lines())
+                }
+                trimScrollback(scrollback)
+                iosInputBuffers[deviceId] = ""
+
+                publishTopologyState()
+                refreshOpenTerminal(device)
             }
-            trimScrollback(scrollback)
-            iosInputBuffers[deviceId] = ""
-
-            publishTopologyState()
-            refreshOpenTerminal(device)
         }
     }
 
@@ -889,42 +965,94 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- PC Desktop Tools Interactions ---
+    // --- PC & Server Desktop Tools Interactions ---
 
-    fun applyPcIpConfig(deviceId: DeviceId, ipText: String, maskText: String, gatewayText: String) {
+    fun applyPcIpConfig(deviceId: DeviceId, ipText: String, maskText: String, gatewayText: String, dnsText: String = "") {
         viewModelScope.launch(Dispatchers.Default) {
-            val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@launch
-            val parsedIp = Ipv4Address.parseOrNull(ipText.trim())
-            val parsedMask = SubnetMask.parseOrNull(maskText.trim())
-            val trimmedGw = gatewayText.trim()
-            val parsedGw = if (trimmedGw.isEmpty()) null else Ipv4Address.parseOrNull(trimmedGw)
+            engine.withEngineLock {
+                val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@withEngineLock
+                val parsedIp = Ipv4Address.parseOrNull(ipText.trim())
+                val parsedMask = SubnetMask.parseOrNull(maskText.trim())
+                val trimmedGw = gatewayText.trim()
+                val parsedGw = if (trimmedGw.isEmpty()) null else Ipv4Address.parseOrNull(trimmedGw)
+                val trimmedDns = dnsText.trim()
+                val parsedDns = if (trimmedDns.isEmpty()) null else Ipv4Address.parseOrNull(trimmedDns)
 
-            val errorMsg = when {
-                parsedIp == null -> "Invalid IPv4 address: '$ipText'"
-                parsedMask == null -> "Invalid contiguous subnet mask: '$maskText'"
-                trimmedGw.isNotEmpty() && parsedGw == null -> "Invalid gateway IPv4 address: '$gatewayText'"
-                else -> null
-            }
-
-            if (errorMsg != null) {
-                _uiState.update { state ->
-                    val currentPc = state.pcDesktop?.takeIf { it.deviceId == deviceId } ?: return@update state
-                    state.copy(pcDesktop = currentPc.copy(ipError = errorMsg, ipSavedMessage = null))
+                val errorMsg = when {
+                    parsedIp == null -> "Invalid IPv4 address: '$ipText'"
+                    parsedMask == null -> "Invalid contiguous subnet mask: '$maskText'"
+                    trimmedGw.isNotEmpty() && parsedGw == null -> "Invalid gateway IPv4 address: '$gatewayText'"
+                    trimmedDns.isNotEmpty() && parsedDns == null -> "Invalid DNS IPv4 address: '$dnsText'"
+                    else -> null
                 }
-                return@launch
-            }
 
-            pc.configureIpv4(Ipv4InterfaceAddress(parsedIp!!, parsedMask!!), parsedGw)
-            publishTopologyState()
-            _uiState.update { state ->
-                if (state.openSheetDeviceId != deviceId) return@update state
-                val lines = pcScrollbacks[deviceId].orEmpty()
-                state.copy(
-                    pcDesktop = buildPcDesktopState(pc, lines).copy(
-                        ipError = null,
-                        ipSavedMessage = "Applied ${parsedIp}/${parsedMask.prefixLength}"
+                if (errorMsg != null) {
+                    _uiState.update { state ->
+                        val currentPc = state.pcDesktop?.takeIf { it.deviceId == deviceId } ?: return@update state
+                        state.copy(pcDesktop = currentPc.copy(ipError = errorMsg, ipSavedMessage = null))
+                    }
+                    return@withEngineLock
+                }
+
+                pc.configureIpv4(Ipv4InterfaceAddress(parsedIp!!, parsedMask!!), parsedGw)
+                pc.dnsServer = parsedDns
+                publishTopologyState()
+                _uiState.update { state ->
+                    if (state.openSheetDeviceId != deviceId) return@update state
+                    val lines = pcScrollbacks[deviceId].orEmpty()
+                    state.copy(
+                        pcDesktop = buildPcDesktopState(pc, lines).copy(
+                            ipError = null,
+                            ipSavedMessage = "Applied ${parsedIp}/${parsedMask.prefixLength}"
+                        )
                     )
-                )
+                }
+            }
+        }
+    }
+
+    fun requestPcDhcp(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@withEngineLock
+                pc.requestDhcpLease { lease ->
+                    publishTopologyState()
+                    _uiState.update { state ->
+                        if (state.openSheetDeviceId != deviceId) return@update state
+                        val lines = pcScrollbacks[deviceId].orEmpty()
+                        state.copy(
+                            pcDesktop = buildPcDesktopState(pc, lines).copy(
+                                ipError = if (lease == null) "DHCP failed — no server responded" else null,
+                                ipSavedMessage = lease?.let { "DHCP lease acquired: ${it.toCidrString()}" }
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun addServerDnsRecord(deviceId: DeviceId, hostname: String, ipText: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val srv = engine.topology.getDevice(deviceId) as? ServerDevice ?: return@withEngineLock
+                val parsed = Ipv4Address.parseOrNull(ipText.trim()) ?: return@withEngineLock
+                srv.addDnsRecord(hostname.trim(), parsed)
+                refreshOpenPcDesktop(srv)
+            }
+        }
+    }
+
+    fun addServerAaaUser(deviceId: DeviceId, username: String, password: String, tacacsKey: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val srv = engine.topology.getDevice(deviceId) as? ServerDevice ?: return@withEngineLock
+                srv.addAaaUser(username.trim(), password.trim())
+                if (tacacsKey.isNotBlank()) {
+                    srv.tacacsKey = tacacsKey.trim()
+                    srv.radiusKey = tacacsKey.trim()
+                }
+                refreshOpenPcDesktop(srv)
             }
         }
     }
@@ -939,35 +1067,39 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     fun submitPcCommand(deviceId: DeviceId, explicitCmd: String? = null) {
         viewModelScope.launch(Dispatchers.Default) {
-            val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@launch
-            val prompt = pcPrompts.getOrPut(deviceId) { PcCommandPrompt(pc) }
-            val cmd = explicitCmd ?: pcCmdInputs[deviceId].orEmpty()
-            val scrollback = pcScrollbacks.getOrPut(deviceId) { mutableListOf() }
+            engine.withEngineLock {
+                val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@withEngineLock
+                val prompt = pcPrompts.getOrPut(deviceId) { PcCommandPrompt(pc) }
+                val cmd = explicitCmd ?: pcCmdInputs[deviceId].orEmpty()
+                val scrollback = pcScrollbacks.getOrPut(deviceId) { mutableListOf() }
 
-            scrollback.add("C:\\> $cmd")
-            pcCmdInputs[deviceId] = ""
+                scrollback.add("C:\\> $cmd")
+                pcCmdInputs[deviceId] = ""
 
-            val result = prompt.execute(
-                rawCommand = cmd,
-                onAsyncLine = { line ->
-                    scrollback.add(line)
-                    trimScrollback(scrollback)
-                    refreshOpenPcDesktop(pc)
-                },
-                onAsyncComplete = {
-                    pcCmdRunning[deviceId] = false
-                    refreshOpenPcDesktop(pc)
+                val result = prompt.execute(
+                    rawCommand = cmd,
+                    onAsyncLine = { line ->
+                        scrollback.add(line)
+                        trimScrollback(scrollback)
+                        refreshOpenPcDesktop(pc)
+                    },
+                    onAsyncComplete = {
+                        pcCmdRunning[deviceId] = false
+                        publishTopologyState()
+                        refreshOpenPcDesktop(pc)
+                    }
+                )
+
+                if (result.clearScreen) {
+                    scrollback.clear()
+                } else if (result.immediateOutput.isNotEmpty()) {
+                    scrollback.addAll(result.immediateOutput.lines())
                 }
-            )
-
-            if (result.clearScreen) {
-                scrollback.clear()
-            } else if (result.immediateOutput.isNotEmpty()) {
-                scrollback.addAll(result.immediateOutput.lines())
+                trimScrollback(scrollback)
+                pcCmdRunning[deviceId] = result.isAsyncRunning
+                publishTopologyState()
+                refreshOpenPcDesktop(pc)
             }
-            trimScrollback(scrollback)
-            pcCmdRunning[deviceId] = result.isAsyncRunning
-            refreshOpenPcDesktop(pc)
         }
     }
 
@@ -991,8 +1123,9 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun buildPcDesktopState(pc: PcDevice, lines: List<String>): PcDesktopUiState =
-        PcDesktopUiState(
+    private fun buildPcDesktopState(pc: PcDevice, lines: List<String>): PcDesktopUiState {
+        val srv = pc as? ServerDevice
+        return PcDesktopUiState(
             deviceId = pc.id,
             hostname = pc.hostname,
             macAddress = pc.nic.macAddress.toCiscoString(),
@@ -1000,10 +1133,16 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             ipv4Text = pc.ipv4Address?.address?.toDottedDecimal().orEmpty(),
             maskText = pc.ipv4Address?.mask?.toDottedDecimal() ?: "255.255.255.0",
             gatewayText = pc.defaultGateway?.toDottedDecimal().orEmpty(),
+            dnsText = pc.dnsServer?.toDottedDecimal().orEmpty(),
+            isServer = srv != null,
+            dnsRecords = srv?.dnsRecords?.mapValues { it.value.toDottedDecimal() }.orEmpty(),
+            aaaUsers = srv?.aaaUsers?.toMap().orEmpty(),
+            tacacsKey = srv?.tacacsKey.orEmpty(),
             cmdInput = pcCmdInputs[pc.id].orEmpty(),
             cmdLines = lines.toList(),
             isCmdRunning = pcCmdRunning[pc.id] == true
         )
+    }
 
     // --- .mtr Lab Save / Load ---
 

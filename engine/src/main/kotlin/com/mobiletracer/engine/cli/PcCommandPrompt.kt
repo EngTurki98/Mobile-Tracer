@@ -119,7 +119,12 @@ class PcCommandPrompt(
             }
             return PcCommandResult(immediateOutput = "Requesting IPv4 address via DHCP...", isAsyncRunning = true)
         }
-        return PcCommandResult(immediateOutput = "Usage: ipconfig [/all | /renew]")
+        if (args.size == 1 && args[0].equals("/release", ignoreCase = true)) {
+            pc.nic.ipAddress = null
+            pc.defaultGateway = null
+            return PcCommandResult(immediateOutput = "IPv4 configuration released on FastEthernet0.")
+        }
+        return PcCommandResult(immediateOutput = "Usage: ipconfig [/all | /renew | /release]")
     }
 
     private fun handleNslookup(
@@ -231,14 +236,40 @@ class PcCommandPrompt(
             }
             i++
         }
-        val targetIp = targetToken?.let { Ipv4Address.parseOrNull(it) }
-            ?: return PcCommandResult(immediateOutput = "Ping request could not find host '${targetToken ?: ""}'. Please check the IPv4 address.")
-
+        val token = targetToken
+            ?: return PcCommandResult(immediateOutput = "Usage: ping [-t] [-n count] target_ip_or_host")
         if (pc.topology?.engine == null) {
             return PcCommandResult(immediateOutput = "PC is not connected to a simulation engine.")
         }
 
-        val header = "Pinging ${targetIp.toDottedDecimal()} with 32 bytes of data:\n"
+        val parsedIp = Ipv4Address.parseOrNull(token)
+        if (parsedIp == null) {
+            if (pc.dnsServer == null) {
+                return PcCommandResult(immediateOutput = "Ping request could not find host '$token'. Please check the IPv4 address or configure a DNS server.")
+            }
+            pc.nslookup(token) { resolved ->
+                if (resolved == null) {
+                    onAsyncLine("Ping request could not find host '$token' via DNS server ${pc.dnsServer}.")
+                    onAsyncComplete()
+                } else {
+                    onAsyncLine("Pinging $token [${resolved.toDottedDecimal()}] with 32 bytes of data:")
+                    launchPingSession(resolved, count, onAsyncLine, onAsyncComplete)
+                }
+            }
+            return PcCommandResult(immediateOutput = "Resolving $token via DNS ${pc.dnsServer}...", isAsyncRunning = true)
+        }
+
+        val header = "Pinging ${parsedIp.toDottedDecimal()} with 32 bytes of data:\n"
+        launchPingSession(parsedIp, count, onAsyncLine, onAsyncComplete)
+        return PcCommandResult(immediateOutput = header, isAsyncRunning = true)
+    }
+
+    private fun launchPingSession(
+        targetIp: Ipv4Address,
+        count: Int,
+        onAsyncLine: (String) -> Unit,
+        onAsyncComplete: () -> Unit
+    ) {
         activePing = pc.startPing(
             targetIp = targetIp,
             count = count,
@@ -270,7 +301,6 @@ class PcCommandPrompt(
                 onAsyncComplete()
             }
         )
-        return PcCommandResult(immediateOutput = header, isAsyncRunning = true)
     }
 
     private fun handleTracert(

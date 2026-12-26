@@ -60,12 +60,16 @@ import com.mobiletracer.engine.sim.SimulationPacketHop
 fun protocolBadgeColor(protocolTag: String, isDropped: Boolean = false): Color {
     if (isDropped) return Color(0xFFEF4444)
     return when (SimulationModeController.normalizeProtocolKey(protocolTag)) {
-        "ICMP" -> Color(0xFF38BDF8)
+        "ICMP", "ICMPV6" -> Color(0xFF38BDF8)
         "ARP" -> Color(0xFF22C55E)
         "STP" -> Color(0xFFF59E0B)
         "CDP", "LLDP" -> Color(0xFFA855F7)
         "DTP", "VTP", "LACP", "PAGP" -> Color(0xFFEC4899)
-        "OSPF", "BGP" -> Color(0xFF14B8A6)
+        "OSPF", "EIGRP", "BGP" -> Color(0xFF14B8A6)
+        "DHCP", "DNS" -> Color(0xFF6366F1)
+        "HSRP", "VRRP" -> Color(0xFFF97316)
+        "SSH", "TELNET", "TACACS+", "RADIUS" -> Color(0xFF10B981)
+        "GRE", "ESP" -> Color(0xFF8B5CF6)
         else -> Color(0xFF94A3B8)
     }
 }

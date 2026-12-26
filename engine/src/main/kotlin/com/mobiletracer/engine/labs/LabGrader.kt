@@ -90,7 +90,7 @@ data class GuidedLabDefinition(
  */
 object LabGradingEngine {
 
-    fun grade(lab: GuidedLabDefinition, engine: SimulationEngine): LabGradeReport {
+    fun grade(lab: GuidedLabDefinition, engine: SimulationEngine): LabGradeReport = engine.withEngineLock {
         val graded = lab.objectives.map { obj ->
             val res = runCatching { obj.check(engine) }
                 .getOrElse { ex -> ObjectiveCheckResult(false, "Check error: ${ex.message}") }
@@ -106,7 +106,7 @@ object LabGradingEngine {
         val total = graded.sumOf { it.points }.coerceAtLeast(1)
         val earned = graded.filter { it.passed }.sumOf { it.points }
         val pct = (earned * 100) / total
-        return LabGradeReport(
+        LabGradeReport(
             labId = lab.id,
             labTitle = lab.title,
             earnedPoints = earned,
@@ -342,9 +342,15 @@ object LabGradingEngine {
         }
     }
 
-    fun drainUntilDone(engine: SimulationEngine, maxSteps: Int = 500, condition: () -> Boolean) {
+    fun drainUntilDone(
+        engine: SimulationEngine,
+        maxSteps: Int = 500,
+        maxSimAdvanceMs: Long = 4_000L,
+        condition: () -> Boolean
+    ) {
+        val deadline = engine.currentTimeMs + maxSimAdvanceMs
         var steps = 0
-        while (!condition() && steps < maxSteps && engine.pendingEventCount > 0) {
+        while (!condition() && steps < maxSteps && engine.pendingEventCount > 0 && engine.currentTimeMs <= deadline) {
             engine.stepNextEvent()
             steps++
         }

@@ -31,6 +31,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -57,15 +58,19 @@ import androidx.compose.ui.unit.sp
 import com.mobiletracer.app.viewmodel.PcDesktopUiState
 
 /**
- * End-device PC Desktop Tools panel providing:
- * 1. Static IPv4 Configuration GUI (IP, Subnet Mask, Default Gateway, live NIC MAC & link state)
- * 2. Desktop Command Prompt (`C:\>`) wired to real `PcCommandPrompt` (`ipconfig`, `arp`, `ping`, `tracert`)
+ * End-device PC & Server Desktop Tools panel providing:
+ * 1. IPv4 + DNS Configuration GUI + One-Tap Real DHCP Lease (DORA)
+ * 2. Desktop Command Prompt (`C:\>`) wired to real `PcCommandPrompt` (`ipconfig`, `arp`, `ping`, `tracert`, `nslookup`, `ssh`, `telnet`)
+ * 3. Server Services Panel (on Server devices): live DNS A-Records & AAA TACACS+/RADIUS configuration
  */
 @Composable
 fun PcDesktopPanel(
     state: PcDesktopUiState,
     poweredOn: Boolean,
-    onApplyIpConfig: (ip: String, mask: String, gateway: String) -> Unit,
+    onApplyIpConfig: (ip: String, mask: String, gateway: String, dns: String) -> Unit,
+    onRequestDhcp: () -> Unit,
+    onAddDnsRecord: (hostname: String, ip: String) -> Unit,
+    onAddAaaUser: (username: String, password: String, tacacsKey: String) -> Unit,
     onCmdInputChanged: (String) -> Unit,
     onSubmitCmd: (String?) -> Unit,
     onCancelCmd: () -> Unit,
@@ -90,7 +95,7 @@ fun PcDesktopPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Desktop • ${state.hostname}",
+                    text = "${if (state.isServer) "Server" else "Desktop"} • ${state.hostname}",
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
                     modifier = Modifier.weight(1f)
@@ -104,12 +109,12 @@ fun PcDesktopPanel(
                 IconButton(onClick = onTogglePower) {
                     Icon(
                         imageVector = Icons.Default.PowerSettingsNew,
-                        contentDescription = "Toggle PC power",
+                        contentDescription = "Toggle power",
                         tint = if (poweredOn) Color(0xFF22C55E) else Color(0xFFF87171)
                     )
                 }
                 IconButton(onClick = onClose) {
-                    Icon(Icons.Default.Close, contentDescription = "Close PC desktop")
+                    Icon(Icons.Default.Close, contentDescription = "Close desktop")
                 }
             }
 
@@ -117,29 +122,43 @@ fun PcDesktopPanel(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text("IP Configuration") }
+                    text = { Text("IP Config", fontSize = 12.sp) }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("Command Prompt") }
+                    text = { Text("Command Prompt", fontSize = 12.sp) }
                 )
+                if (state.isServer) {
+                    Tab(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        text = { Text("Services", fontSize = 12.sp) }
+                    )
+                }
             }
 
-            if (selectedTab == 0) {
-                PcIpConfigTab(
+            when (selectedTab) {
+                0 -> PcIpConfigTab(
                     state = state,
                     poweredOn = poweredOn,
                     onApplyIpConfig = onApplyIpConfig,
+                    onRequestDhcp = onRequestDhcp,
                     modifier = Modifier.weight(1f)
                 )
-            } else {
-                PcCommandPromptTab(
+                1 -> PcCommandPromptTab(
                     state = state,
                     poweredOn = poweredOn,
                     onCmdInputChanged = onCmdInputChanged,
                     onSubmitCmd = onSubmitCmd,
                     onCancelCmd = onCancelCmd,
+                    modifier = Modifier.weight(1f)
+                )
+                2 -> ServerServicesTab(
+                    state = state,
+                    poweredOn = poweredOn,
+                    onAddDnsRecord = onAddDnsRecord,
+                    onAddAaaUser = onAddAaaUser,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -151,19 +170,21 @@ fun PcDesktopPanel(
 private fun PcIpConfigTab(
     state: PcDesktopUiState,
     poweredOn: Boolean,
-    onApplyIpConfig: (String, String, String) -> Unit,
+    onApplyIpConfig: (String, String, String, String) -> Unit,
+    onRequestDhcp: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var ipField by remember(state.deviceId, state.ipv4Text) { mutableStateOf(state.ipv4Text) }
     var maskField by remember(state.deviceId, state.maskText) { mutableStateOf(state.maskText) }
     var gwField by remember(state.deviceId, state.gatewayText) { mutableStateOf(state.gatewayText) }
+    var dnsField by remember(state.deviceId, state.dnsText) { mutableStateOf(state.dnsText) }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = "FastEthernet0 MAC: ${state.macAddress}",
@@ -199,6 +220,15 @@ private fun PcIpConfigTab(
             enabled = poweredOn,
             modifier = Modifier.fillMaxWidth()
         )
+        OutlinedTextField(
+            value = dnsField,
+            onValueChange = { dnsField = it },
+            label = { Text("DNS Server (optional)") },
+            placeholder = { Text("8.8.8.8") },
+            singleLine = true,
+            enabled = poweredOn,
+            modifier = Modifier.fillMaxWidth()
+        )
 
         if (state.ipError != null) {
             Text(
@@ -216,12 +246,141 @@ private fun PcIpConfigTab(
             )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { onApplyIpConfig(ipField, maskField, gwField, dnsField) },
+                enabled = poweredOn,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Apply Static IP", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = onRequestDhcp,
+                enabled = poweredOn,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("DHCP Renew", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerServicesTab(
+    state: PcDesktopUiState,
+    poweredOn: Boolean,
+    onAddDnsRecord: (String, String) -> Unit,
+    onAddAaaUser: (String, String, String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var dnsHost by remember { mutableStateOf("") }
+    var dnsIp by remember { mutableStateOf("") }
+    var aaaUser by remember { mutableStateOf("") }
+    var aaaPass by remember { mutableStateOf("") }
+    var tacacsKey by remember(state.deviceId, state.tacacsKey) { mutableStateOf(state.tacacsKey) }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("DNS A-Records (UDP 53)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        if (state.dnsRecords.isEmpty()) {
+            Text("No DNS records yet.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            state.dnsRecords.forEach { (host, ip) ->
+                Text(
+                    text = "  $host  ->  $ip",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = dnsHost,
+                onValueChange = { dnsHost = it },
+                label = { Text("Host", fontSize = 11.sp) },
+                placeholder = { Text("www.lab.local") },
+                singleLine = true,
+                enabled = poweredOn,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = dnsIp,
+                onValueChange = { dnsIp = it },
+                label = { Text("IPv4", fontSize = 11.sp) },
+                placeholder = { Text("10.0.0.10") },
+                singleLine = true,
+                enabled = poweredOn,
+                modifier = Modifier.weight(1f)
+            )
+        }
         Button(
-            onClick = { onApplyIpConfig(ipField, maskField, gwField) },
+            onClick = {
+                if (dnsHost.isNotBlank() && dnsIp.isNotBlank()) {
+                    onAddDnsRecord(dnsHost.trim(), dnsIp.trim())
+                    dnsHost = ""
+                    dnsIp = ""
+                }
+            },
             enabled = poweredOn,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Apply IPv4 Configuration")
+            Text("Add DNS A-Record", fontSize = 12.sp)
+        }
+
+        HorizontalDivider()
+        Text("AAA TACACS+ / RADIUS Users", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Text(
+            text = "Users: ${state.aaaUsers.keys.joinToString(", ").ifEmpty { "none" }} • Key: ${state.tacacsKey.ifEmpty { "unset" }}",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = tacacsKey,
+            onValueChange = { tacacsKey = it },
+            label = { Text("Shared TACACS+/RADIUS Key", fontSize = 11.sp) },
+            singleLine = true,
+            enabled = poweredOn,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = aaaUser,
+                onValueChange = { aaaUser = it },
+                label = { Text("Username", fontSize = 11.sp) },
+                singleLine = true,
+                enabled = poweredOn,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = aaaPass,
+                onValueChange = { aaaPass = it },
+                label = { Text("Password", fontSize = 11.sp) },
+                singleLine = true,
+                enabled = poweredOn,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        OutlinedButton(
+            onClick = {
+                if (aaaUser.isNotBlank() && aaaPass.isNotBlank()) {
+                    onAddAaaUser(aaaUser.trim(), aaaPass.trim(), tacacsKey.trim())
+                    aaaUser = ""
+                    aaaPass = ""
+                }
+            },
+            enabled = poweredOn,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save AAA User & Key", fontSize = 12.sp)
         }
     }
 }
@@ -318,12 +477,13 @@ private fun PcCommandPromptTab(
             }
         }
 
+        val gw = state.gatewayText.ifBlank { "192.168.1.1" }
         val quickChips: List<Pair<String, () -> Unit>> = listOf(
             "ipconfig /all" to { onSubmitCmd("ipconfig /all") },
+            "ipconfig /renew" to { onSubmitCmd("ipconfig /renew") },
             "arp -a" to { onSubmitCmd("arp -a") },
-            "ping 192.168.1.20" to { onSubmitCmd("ping 192.168.1.20") },
-            "ping 192.168.1.1" to { onSubmitCmd("ping 192.168.1.1") },
-            "tracert 192.168.1.1" to { onSubmitCmd("tracert 192.168.1.1") },
+            "ping $gw" to { onSubmitCmd("ping $gw") },
+            "tracert $gw" to { onSubmitCmd("tracert $gw") },
             "Ctrl+C" to onCancelCmd,
             "cls" to { onSubmitCmd("cls") }
         )

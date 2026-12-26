@@ -5,6 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -246,26 +249,28 @@ private fun HardwareSlotCard(
                 )
             }
             HorizontalDivider()
-            Row(
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 for (mod in slot.acceptedModules) {
                     val isInstalled = mod == slot.installedModule
                     OutlinedButton(
                         onClick = { onInstall(mod) },
                         enabled = !isInstalled,
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Text(mod.code, fontSize = 10.sp, maxLines = 1)
+                        Text(mod.code, fontSize = 11.sp, maxLines = 1)
                     }
                 }
                 if (slot.installedModule != HardwareModuleType.EMPTY) {
                     OutlinedButton(
                         onClick = onRemove,
-                        modifier = Modifier.weight(1f)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Text("Remove", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+                        Text("Remove", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
                     }
                 }
             }

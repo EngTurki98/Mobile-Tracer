@@ -43,9 +43,12 @@ internal object IosPhase6Commands {
                 help = "IP routing table",
                 allowPipe = true,
                 executor = { ctx ->
-                    val r = ctx.device as? RouterDevice
-                        ?: return@keyword CliActionResult("% Routing table requires a Layer 3 router.", isError = true)
-                    CliActionResult(output = r.routingTable.formatShowIpRoute(r.connectedIpv4Routes()))
+                    when (val dev = ctx.device) {
+                        is RouterDevice -> CliActionResult(output = dev.routingTable.formatShowIpRoute(dev.connectedIpv4Routes()))
+                        is com.mobiletracer.engine.device.MultilayerSwitchDevice ->
+                            CliActionResult(output = dev.routingTable.formatShowIpRoute(dev.connectedIpv4Routes()))
+                        else -> CliActionResult("% Routing table requires a Layer 3 router or multilayer switch.", isError = true)
+                    }
                 }
             )
             keyword(name = "ospf", help = "OSPF information") {
@@ -234,12 +237,12 @@ internal object IosPhase6Commands {
                             matcher = CliMatcher.Ipv4Arg("nextHop", helpText = "Forwarding router's address"),
                             negatable = true,
                             executor = { ctx ->
-                                val r = ctx.device as? RouterDevice
-                                    ?: return@arg CliActionResult("% Static routing requires a Layer 3 router.", isError = true)
+                                val rt = l3RoutingTableOf(ctx.device)
+                                    ?: return@arg CliActionResult("% Static routing requires a Layer 3 router or multilayer switch.", isError = true)
                                 val net = ctx.getIpv4("net")
                                 val mask = ctx.getSubnetMask("mask")
                                 val nh = ctx.getIpv4("nextHop")
-                                r.routingTable.addStaticIpv4(
+                                rt.addStaticIpv4(
                                     StaticIpv4RouteConfig(
                                         network = net.networkAddress(mask),
                                         mask = mask,
@@ -250,9 +253,9 @@ internal object IosPhase6Commands {
                                 CliActionResult()
                             },
                             negateExecutor = { ctx ->
-                                val r = ctx.device as? RouterDevice ?: return@arg CliActionResult()
+                                val rt = l3RoutingTableOf(ctx.device) ?: return@arg CliActionResult()
                                 val mask = ctx.getSubnetMask("mask")
-                                r.routingTable.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, ctx.getIpv4("nextHop"))
+                                rt.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, ctx.getIpv4("nextHop"))
                                 CliActionResult()
                             }
                         ) {
@@ -260,13 +263,13 @@ internal object IosPhase6Commands {
                                 matcher = CliMatcher.IntRangeArg("ad", 1, 255, helpText = "Distance metric for this route"),
                                 negatable = true,
                                 executor = { ctx ->
-                                    val r = ctx.device as? RouterDevice
-                                        ?: return@arg CliActionResult("% Static routing requires a Layer 3 router.", isError = true)
+                                    val rt = l3RoutingTableOf(ctx.device)
+                                        ?: return@arg CliActionResult("% Static routing requires a Layer 3 router or multilayer switch.", isError = true)
                                     val net = ctx.getIpv4("net")
                                     val mask = ctx.getSubnetMask("mask")
                                     val nh = ctx.getIpv4("nextHop")
                                     val ad = ctx.getInt("ad")
-                                    r.routingTable.addStaticIpv4(
+                                    rt.addStaticIpv4(
                                         StaticIpv4RouteConfig(
                                             network = net.networkAddress(mask),
                                             mask = mask,
@@ -277,9 +280,9 @@ internal object IosPhase6Commands {
                                     CliActionResult()
                                 },
                                 negateExecutor = { ctx ->
-                                    val r = ctx.device as? RouterDevice ?: return@arg CliActionResult()
+                                    val rt = l3RoutingTableOf(ctx.device) ?: return@arg CliActionResult()
                                     val mask = ctx.getSubnetMask("mask")
-                                    r.routingTable.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, ctx.getIpv4("nextHop"))
+                                    rt.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, ctx.getIpv4("nextHop"))
                                     CliActionResult()
                                 }
                             )
@@ -289,12 +292,12 @@ internal object IosPhase6Commands {
                             matcher = CliMatcher.InterfaceArg("iface", allowSubinterface = true),
                             negatable = true,
                             executor = { ctx ->
-                                val r = ctx.device as? RouterDevice
-                                    ?: return@arg CliActionResult("% Static routing requires a Layer 3 router.", isError = true)
+                                val rt = l3RoutingTableOf(ctx.device)
+                                    ?: return@arg CliActionResult("% Static routing requires a Layer 3 router or multilayer switch.", isError = true)
                                 val net = ctx.getIpv4("net")
                                 val mask = ctx.getSubnetMask("mask")
                                 val egress = ctx.getInterface("iface")
-                                r.routingTable.addStaticIpv4(
+                                rt.addStaticIpv4(
                                     StaticIpv4RouteConfig(
                                         network = net.networkAddress(mask),
                                         mask = mask,
@@ -305,9 +308,9 @@ internal object IosPhase6Commands {
                                 CliActionResult()
                             },
                             negateExecutor = { ctx ->
-                                val r = ctx.device as? RouterDevice ?: return@arg CliActionResult()
+                                val rt = l3RoutingTableOf(ctx.device) ?: return@arg CliActionResult()
                                 val mask = ctx.getSubnetMask("mask")
-                                r.routingTable.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, null)
+                                rt.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, null)
                                 CliActionResult()
                             }
                         ) {
@@ -315,12 +318,12 @@ internal object IosPhase6Commands {
                                 matcher = CliMatcher.IntRangeArg("ad", 1, 255, helpText = "Distance metric for this route"),
                                 negatable = true,
                                 executor = { ctx ->
-                                    val r = ctx.device as? RouterDevice
-                                        ?: return@arg CliActionResult("% Static routing requires a Layer 3 router.", isError = true)
+                                    val rt = l3RoutingTableOf(ctx.device)
+                                        ?: return@arg CliActionResult("% Static routing requires a Layer 3 router or multilayer switch.", isError = true)
                                     val net = ctx.getIpv4("net")
                                     val mask = ctx.getSubnetMask("mask")
                                     val egress = ctx.getInterface("iface")
-                                    r.routingTable.addStaticIpv4(
+                                    rt.addStaticIpv4(
                                         StaticIpv4RouteConfig(
                                             network = net.networkAddress(mask),
                                             mask = mask,
@@ -331,9 +334,9 @@ internal object IosPhase6Commands {
                                     CliActionResult()
                                 },
                                 negateExecutor = { ctx ->
-                                    val r = ctx.device as? RouterDevice ?: return@arg CliActionResult()
+                                    val rt = l3RoutingTableOf(ctx.device) ?: return@arg CliActionResult()
                                     val mask = ctx.getSubnetMask("mask")
-                                    r.routingTable.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, null)
+                                    rt.removeStaticIpv4(ctx.getIpv4("net").networkAddress(mask), mask, null)
                                     CliActionResult()
                                 }
                             )
@@ -1417,4 +1420,11 @@ internal object IosPhase6Commands {
         )
         return CliActionResult()
     }
+
+    private fun l3RoutingTableOf(device: com.mobiletracer.engine.device.CiscoIosDevice): com.mobiletracer.engine.l3.RoutingTable? =
+        when (device) {
+            is RouterDevice -> device.routingTable
+            is com.mobiletracer.engine.device.MultilayerSwitchDevice -> device.routingTable
+            else -> null
+        }
 }

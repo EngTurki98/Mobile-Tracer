@@ -196,6 +196,20 @@ object IosCommandRegistry {
                 allowPipe = true,
                 executor = { ctx -> executeRouterPing(ctx) }
             )
+            keyword(name = "ipv6", help = "Send IPv6 echo messages") {
+                arg(
+                    matcher = CliMatcher.WordArg("targetIpv6", helpText = "Destination IPv6 address"),
+                    allowPipe = true,
+                    executor = { ctx -> executeRouterIpv6Ping(ctx) }
+                )
+            }
+        }
+        root.keyword(name = "traceroute", help = "Trace route to destination") {
+            arg(
+                matcher = CliMatcher.Ipv4Arg("targetIp", helpText = "Destination IPv4 address"),
+                allowPipe = true,
+                executor = { ctx -> executeRouterTraceroute(ctx) }
+            )
         }
         root.keyword(name = "show", help = "Show running system information") {
             keyword(
@@ -1479,27 +1493,33 @@ object IosCommandRegistry {
             ?: return CliActionResult(output = "% Device is not attached to a SimulationEngine.", isError = true)
 
         var summary: PingSummary? = null
-        when (val dev = ctx.device) {
-            is RouterDevice -> dev.startPing(
-                targetIp = targetIp,
-                count = 5,
-                timeoutMs = 1_000L,
-                intervalMs = 200L,
-                onSessionComplete = { summary = it }
-            )
-            is com.mobiletracer.engine.device.MultilayerSwitchDevice -> dev.startPing(
-                targetIp = targetIp,
-                count = 5,
-                timeoutMs = 1_000L,
-                intervalMs = 200L,
-                onSessionComplete = { summary = it }
-            )
-            else -> return CliActionResult(output = "% Ping requires an L3 router or multilayer switch.", isError = true)
+        sim.withEngineLock {
+            when (val dev = ctx.device) {
+                is RouterDevice -> dev.startPing(
+                    targetIp = targetIp,
+                    count = 5,
+                    timeoutMs = 1_000L,
+                    intervalMs = 200L,
+                    onSessionComplete = { summary = it }
+                )
+                is com.mobiletracer.engine.device.MultilayerSwitchDevice -> dev.startPing(
+                    targetIp = targetIp,
+                    count = 5,
+                    timeoutMs = 1_000L,
+                    intervalMs = 200L,
+                    onSessionComplete = { summary = it }
+                )
+                else -> return@withEngineLock
+            }
+            val maxEndTime = sim.currentTimeMs + 6_000L
+            var steps = 0
+            while (summary == null && sim.currentTimeMs < maxEndTime && sim.pendingEventCount > 0 && steps < 1_000) {
+                sim.stepNextEvent()
+                steps++
+            }
         }
-        // Advance simulation synchronously in headless CLI mode until ping probes finish
-        val maxEndTime = sim.currentTimeMs + 10_000L
-        while (summary == null && sim.currentTimeMs < maxEndTime && sim.pendingEventCount > 0) {
-            sim.stepNextEvent()
+        if (ctx.device !is RouterDevice && ctx.device !is com.mobiletracer.engine.device.MultilayerSwitchDevice) {
+            return CliActionResult(output = "% Ping requires an L3 router or multilayer switch.", isError = true)
         }
         val finalSummary = summary ?: return CliActionResult(output = ".....\nSuccess rate is 0 percent (0/5)")
         val symbols = finalSummary.probes.joinToString("") { probe ->
@@ -1521,6 +1541,70 @@ object IosCommandRegistry {
             appendLine(symbols)
             append("Success rate is $pct percent (${finalSummary.received}/${finalSummary.sent})$rttPart")
         }
+        return CliActionResult(output = output)
+    }
+
+    private fun executeRouterIpv6Ping(ctx: CliCommandContext): CliActionResult {
+        val router = ctx.device as? RouterDevice
+            ?: return CliActionResult(output = "% IPv6 ping requires a Layer 3 router.", isError = true)
+        val sim = router.topology?.engine
+            ?: return CliActionResult(output = "% Device is not attached to a SimulationEngine.", isError = true)
+        val targetV6 = com.mobiletracer.engine.model.Ipv6Address.parseOrNull(ctx.getString("targetIpv6"))
+            ?: return CliActionResult(output = "% Invalid IPv6 address '${ctx.getString("targetIpv6")}'.", isError = true)
+
+        var done = false
+        var rx = 0
+        var total = 5
+        sim.withEngineLock {
+            router.startIpv6Ping(targetV6, count = 5, timeoutMs = 1_000L) { r, t ->
+                rx = r
+                total = t
+                done = true
+            }
+            val deadline = sim.currentTimeMs + 5_000L
+            var steps = 0
+            while (!done && sim.currentTimeMs < deadline && sim.pendingEventCount > 0 && steps < 1_000) {
+                sim.stepNextEvent()
+                steps++
+            }
+        }
+        val symbols = "!".repeat(rx) + ".".repeat((total - rx).coerceAtLeast(0))
+        val pct = (rx * 100) / total.coerceAtLeast(1)
+        return CliActionResult(
+            output = buildString {
+                appendLine("Type escape sequence to abort.")
+                appendLine("Sending $total, 100-byte ICMP Echos to ${targetV6.toCompressedString()}, timeout is 2 seconds:")
+                appendLine(symbols)
+                append("Success rate is $pct percent ($rx/$total)")
+            }
+        )
+    }
+
+    private fun executeRouterTraceroute(ctx: CliCommandContext): CliActionResult {
+        val router = ctx.device as? RouterDevice
+            ?: return CliActionResult(output = "% Traceroute requires a Layer 3 router.", isError = true)
+        val sim = router.topology?.engine
+            ?: return CliActionResult(output = "% Device is not attached to a SimulationEngine.", isError = true)
+        val targetIp = ctx.getIpv4("targetIp")
+
+        var hops: List<com.mobiletracer.engine.l3.TracertHop>? = null
+        sim.withEngineLock {
+            router.startTraceroute(targetIp, maxHops = 15, timeoutMs = 800L) { hops = it }
+            val deadline = sim.currentTimeMs + 15_000L
+            var steps = 0
+            while (hops == null && sim.currentTimeMs < deadline && sim.pendingEventCount > 0 && steps < 2_000) {
+                sim.stepNextEvent()
+                steps++
+            }
+        }
+        val finalHops = hops.orEmpty()
+        val output = buildString {
+            appendLine("Type escape sequence to abort.")
+            appendLine("Tracing the route to $targetIp")
+            for (h in finalHops) {
+                appendLine("  ${h.formatLine()}")
+            }
+        }.trimEnd()
         return CliActionResult(output = output)
     }
 }

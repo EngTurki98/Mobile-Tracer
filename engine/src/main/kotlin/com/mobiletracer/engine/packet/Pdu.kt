@@ -1,6 +1,7 @@
 package com.mobiletracer.engine.packet
 
 import com.mobiletracer.engine.model.Ipv4Address
+import com.mobiletracer.engine.model.Ipv6Address
 import com.mobiletracer.engine.model.MacAddress
 import com.mobiletracer.engine.model.VlanId
 import kotlinx.serialization.Serializable
@@ -691,6 +692,91 @@ data class Ipv4Packet(
             )
         )
         addAll(payload.toOsiDetails())
+    }
+}
+
+@Serializable
+enum class Icmpv6Type(val typeCode: Int, val displayName: String) {
+    DESTINATION_UNREACHABLE(1, "Destination Unreachable (1)"),
+    TIME_EXCEEDED(3, "Time Exceeded (3)"),
+    ECHO_REQUEST(128, "Echo Request (128)"),
+    ECHO_REPLY(129, "Echo Reply (129)"),
+    NEIGHBOR_SOLICITATION(135, "Neighbor Solicitation (135)"),
+    NEIGHBOR_ADVERTISEMENT(136, "Neighbor Advertisement (136)")
+}
+
+/**
+ * RFC 4443 / RFC 4861 ICMPv6 & Neighbor Discovery packet.
+ */
+@Serializable
+data class Icmpv6Packet(
+    val type: Icmpv6Type,
+    val code: Int = 0,
+    val identifier: Int = 0,
+    val sequence: Int = 0,
+    val payloadBytes: Int = 32,
+    val targetAddress: Ipv6Address? = null,
+    val linkLayerMac: MacAddress? = null
+) {
+    val sizeBytes: Int get() = 8 + payloadBytes
+    val protocolTag: String get() = "ICMPV6"
+
+    fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_3_NETWORK,
+            protocol = "ICMPv6",
+            summary = "${type.displayName} id=$identifier seq=$sequence",
+            fields = buildMap {
+                put("Type", type.displayName)
+                put("Code", code.toString())
+                put("Identifier", identifier.toString())
+                put("Sequence", sequence.toString())
+                if (targetAddress != null) put("Target IPv6", targetAddress.toCompressedString())
+                if (linkLayerMac != null) put("Link-Layer MAC", linkLayerMac.toCiscoString())
+            }
+        )
+    )
+}
+
+/**
+ * RFC 8200 IPv6 packet carried inside Ethernet II (`EtherType.IPV6` = 0x86DD).
+ */
+@Serializable
+data class Ipv6Packet(
+    val srcIp: Ipv6Address,
+    val dstIp: Ipv6Address,
+    val hopLimit: Int = 64,
+    val trafficClass: Int = 0,
+    val nextHeader: Int = 58, // 58 = ICMPv6
+    val icmpv6Payload: Icmpv6Packet? = null
+) : L2Payload {
+    init {
+        require(hopLimit in 0..255) { "IPv6 Hop Limit must be in 0..255, got $hopLimit" }
+    }
+
+    override val etherType: EtherType get() = EtherType.IPV6
+    override val sizeBytes: Int get() = 40 + (icmpv6Payload?.sizeBytes ?: 0)
+    override val protocolTag: String get() = icmpv6Payload?.protocolTag ?: "IPV6"
+
+    fun decrementHopLimit(): Ipv6Packet = copy(hopLimit = (hopLimit - 1).coerceAtLeast(0))
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = buildList {
+        add(
+            OsiLayerDetail(
+                layer = OsiLayer.LAYER_3_NETWORK,
+                protocol = "IPv6",
+                summary = "${srcIp.toCompressedString()} -> ${dstIp.toCompressedString()} (HopLimit=$hopLimit)",
+                fields = mapOf(
+                    "Version" to "6",
+                    "Traffic Class" to trafficClass.toString(),
+                    "Next Header" to if (nextHeader == 58) "ICMPv6 (58)" else nextHeader.toString(),
+                    "Hop Limit" to hopLimit.toString(),
+                    "Source IPv6" to srcIp.toCompressedString(),
+                    "Destination IPv6" to dstIp.toCompressedString()
+                )
+            )
+        )
+        if (icmpv6Payload != null) addAll(icmpv6Payload.toOsiDetails())
     }
 }
 

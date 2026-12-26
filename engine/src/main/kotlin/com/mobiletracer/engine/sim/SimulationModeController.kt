@@ -184,11 +184,17 @@ class SimulationModeController(
 
     companion object {
         val DEFAULT_PROTOCOLS: Set<String> = linkedSetOf(
-            "ICMP", "ARP", "STP", "DTP", "VTP", "LACP", "PAgP", "CDP", "LLDP", "OSPF", "BGP"
+            "ICMP", "ICMPV6", "ARP",
+            "STP", "DTP", "VTP", "LACP", "PAGP", "CDP", "LLDP",
+            "OSPF", "EIGRP", "BGP",
+            "DHCP", "DNS", "HSRP", "VRRP",
+            "SSH", "TELNET", "GRE", "ESP",
+            "TACACS+", "RADIUS", "TCP", "UDP"
         )
 
         fun normalizeProtocolKey(tag: String): String = when (tag.uppercase()) {
             "RSTP", "MSTP", "STP" -> "STP"
+            "PAGP" -> "PAGP"
             else -> tag.uppercase()
         }
 

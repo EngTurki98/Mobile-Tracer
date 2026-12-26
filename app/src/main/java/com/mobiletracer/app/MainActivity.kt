@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.SettingsInputAntenna
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -60,6 +61,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -315,6 +317,9 @@ private fun MobileTracerWorkspaceScreen(
                 )
             }
 
+            var viewportCenterX by remember { mutableFloatStateOf(440f) }
+            var viewportCenterY by remember { mutableFloatStateOf(360f) }
+
             val hasConsoleOpen = state.iosTerminal != null || state.pcDesktop != null
             Box(
                 modifier = Modifier
@@ -328,19 +333,60 @@ private fun MobileTracerWorkspaceScreen(
                     activeTool = state.activeTool,
                     cableDraft = state.cableDraft,
                     activeSimHop = if (state.isSimulationMode) state.activeSimHop else null,
+                    fitTriggerVersion = state.fitTriggerVersion,
                     showPortLabels = state.showPortLabels,
                     snapToGrid = state.snapToGrid,
                     darkMode = state.darkMode,
                     onDeviceTap = viewModel::onDeviceTapped,
+                    onLinkTap = viewModel::onLinkTapped,
                     onEnvelopeTap = viewModel::openPduInspector,
                     onCanvasBackgroundTap = viewModel::onCanvasBackgroundTapped,
-                    onDeviceMoved = viewModel::moveDevice
+                    onDeviceMoved = viewModel::moveDevice,
+                    onViewportCenterChanged = { cx, cy ->
+                        viewportCenterX = cx
+                        viewportCenterY = cy
+                    }
                 )
+
+                // Floating live Cable Mode guidance pill so connecting devices on mobile is effortless
+                if (state.cableDraft.sourceDeviceId != null && state.cableDraft.sourceInterface != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xEE065F46),
+                        border = BorderStroke(1.dp, Color(0xFF34D399)),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Cable, contentDescription = null, tint = Color(0xFF6EE7B7), modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "${state.cableDraft.sourceDeviceId.value}:${state.cableDraft.sourceInterface.shortName} → Tap destination",
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            TextButton(
+                                onClick = viewModel::cancelActiveCableDraft,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            ) {
+                                Text("Cancel", color = Color(0xFFFDE68A), fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
 
                 if (!hasConsoleOpen && selectedDevice != null) {
                     SelectedDeviceActionBar(
                         device = selectedDevice,
                         onOpenConsole = { viewModel.openDeviceConsole(selectedDevice.id) },
+                        onQuickCable = { viewModel.quickCableFromSelected(selectedDevice.id) },
                         onOpenPhysical = { viewModel.openPhysicalRack(selectedDevice.id) },
                         onTogglePower = { viewModel.toggleDevicePower(selectedDevice.id) },
                         onManageCables = { showDeviceLinksDialog = true },
@@ -377,7 +423,10 @@ private fun MobileTracerWorkspaceScreen(
                 PcDesktopPanel(
                     state = state.pcDesktop,
                     poweredOn = sheetDevice.poweredOn,
-                    onApplyIpConfig = { ip, mask, gw -> viewModel.applyPcIpConfig(sheetDevice.id, ip, mask, gw) },
+                    onApplyIpConfig = { ip, mask, gw, dns -> viewModel.applyPcIpConfig(sheetDevice.id, ip, mask, gw, dns) },
+                    onRequestDhcp = { viewModel.requestPcDhcp(sheetDevice.id) },
+                    onAddDnsRecord = { host, ip -> viewModel.addServerDnsRecord(sheetDevice.id, host, ip) },
+                    onAddAaaUser = { user, pass, key -> viewModel.addServerAaaUser(sheetDevice.id, user, pass, key) },
                     onCmdInputChanged = { viewModel.updatePcCmdInput(sheetDevice.id, it) },
                     onSubmitCmd = { viewModel.submitPcCommand(sheetDevice.id, it) },
                     onCancelCmd = { viewModel.cancelPcCommand(sheetDevice.id) },
@@ -391,15 +440,47 @@ private fun MobileTracerWorkspaceScreen(
                 BottomPaletteDock(
                     state = state,
                     onAddDevice = { type ->
-                        val offsetIndex = state.devices.size % 6
-                        val x = 160f + (offsetIndex * 80f)
-                        val y = 200f + ((state.devices.size / 6) * 120f)
-                        viewModel.addDevice(type, x, y)
+                        viewModel.addDevice(type, viewportCenterX, viewportCenterY)
                     },
                     onSelectTool = viewModel::selectTool
                 )
             }
         }
+    }
+
+    if (state.selectedLinkForInspect != null) {
+        val link = state.selectedLinkForInspect
+        AlertDialog(
+            onDismissRequest = viewModel::dismissLinkInspector,
+            title = { Text("Cable Link Details", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "${link.deviceAId.value}:${link.interfaceA.canonical} ↔ ${link.deviceBId.value}:${link.interfaceB.canonical}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text("Cable: ${link.cableType.displayName}", fontSize = 12.sp)
+                    Text(
+                        text = if (link.isUp) "Status: UP / UP" else "Status: DOWN (${link.failureReason ?: "admin down"})",
+                        color = if (link.isUp) Color(0xFF22C55E) else Color(0xFFEF4444),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.disconnectLink(link.id) }) {
+                    Text("Disconnect Cable", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissLinkInspector) {
+                    Text("Close")
+                }
+            }
+        )
     }
 
     if (showGuidedLibraryDialog) {
@@ -490,6 +571,7 @@ private fun MobileTracerWorkspaceScreen(
 private fun SelectedDeviceActionBar(
     device: DeviceNodeUi,
     onOpenConsole: () -> Unit,
+    onQuickCable: () -> Unit,
     onOpenPhysical: () -> Unit,
     onTogglePower: () -> Unit,
     onManageCables: () -> Unit,
@@ -515,7 +597,10 @@ private fun SelectedDeviceActionBar(
                 modifier = Modifier.padding(horizontal = 6.dp)
             )
             IconButton(onClick = onOpenConsole) {
-                Icon(Icons.Default.Terminal, contentDescription = "Open CLI or Desktop")
+                Icon(Icons.Default.Terminal, contentDescription = "Open CLI or Desktop", tint = MaterialTheme.colorScheme.primary)
+            }
+            IconButton(onClick = onQuickCable) {
+                Icon(Icons.Default.Cable, contentDescription = "Quick Cable from ${device.hostname}", tint = Color(0xFF10B981))
             }
             IconButton(onClick = onOpenPhysical) {
                 Icon(Icons.Default.Memory, contentDescription = "Physical Rack View")
