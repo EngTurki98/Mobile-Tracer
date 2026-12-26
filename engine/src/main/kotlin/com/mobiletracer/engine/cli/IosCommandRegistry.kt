@@ -31,6 +31,9 @@ object IosCommandRegistry {
     val lineConfigRoot: CommandNode by lazy { buildLineConfigTree() }
     val routerConfigRoot: CommandNode by lazy { buildRouterConfigTree() }
     val routerAfConfigRoot: CommandNode by lazy { buildRouterAfConfigTree() }
+    val dhcpPoolConfigRoot: CommandNode by lazy { buildDhcpPoolConfigTree() }
+    val stdNamedAclConfigRoot: CommandNode by lazy { buildStdNamedAclConfigTree() }
+    val extNamedAclConfigRoot: CommandNode by lazy { buildExtNamedAclConfigTree() }
     val genericSubConfigRoot: CommandNode by lazy { buildGenericSubConfigTree() }
 
     fun rootForMode(mode: CliMode): CommandNode = when (mode) {
@@ -44,13 +47,13 @@ object IosCommandRegistry {
         is CliMode.LineConfigMode -> lineConfigRoot
         is CliMode.RouterConfig -> routerConfigRoot
         is CliMode.RouterAfConfig -> routerAfConfigRoot
+        is CliMode.DhcpPoolConfig -> dhcpPoolConfigRoot
+        is CliMode.StdNamedAclConfig -> stdNamedAclConfigRoot
+        is CliMode.ExtNamedAclConfig -> extNamedAclConfigRoot
         is CliMode.RouterAfInterfaceConfig,
-        is CliMode.StdNamedAclConfig,
-        is CliMode.ExtNamedAclConfig,
         is CliMode.RouteMapConfig,
         is CliMode.ClassMapConfig,
-        is CliMode.PolicyMapConfig,
-        is CliMode.DhcpPoolConfig -> genericSubConfigRoot
+        is CliMode.PolicyMapConfig -> genericSubConfigRoot
     }
 
     private fun buildUserExecTree(): CommandNode = CommandNode.root {
@@ -170,6 +173,7 @@ object IosCommandRegistry {
                     )
                 }
             }
+            IosPhase6Commands.addClearCommands(this)
         }
         addCommonExecCommands(this, privileged = true)
     }
@@ -290,6 +294,7 @@ object IosCommandRegistry {
                 )
             }
             IosPhase4Commands.addShowCommands(this)
+            IosPhase6Commands.addShowCommands(this)
         }
     }
 
@@ -451,30 +456,51 @@ object IosCommandRegistry {
                     CliActionResult()
                 }
             )
-            keyword(name = "access-list", help = "Named access-list") {
-                keyword(name = "standard", help = "Standard Access List") {
+            keyword(name = "access-list", help = "Named access-list", negatable = true) {
+                keyword(name = "standard", help = "Standard Access List", negatable = true) {
                     arg(
                         matcher = CliMatcher.WordArg("aclName", helpText = "Access-list name"),
+                        negatable = true,
                         executor = { ctx ->
-                            CliActionResult(newMode = CliMode.StdNamedAclConfig(ctx.getString("aclName")))
+                            val name = ctx.getString("aclName")
+                            (ctx.device as? RouterDevice)?.aclEngine?.getOrCreate(name, com.mobiletracer.engine.l3.AclType.STANDARD)
+                            CliActionResult(newMode = CliMode.StdNamedAclConfig(name))
+                        },
+                        negateExecutor = { ctx ->
+                            (ctx.device as? RouterDevice)?.aclEngine?.accessLists?.remove(ctx.getString("aclName"))
+                            CliActionResult()
                         }
                     )
                 }
-                keyword(name = "extended", help = "Extended Access List") {
+                keyword(name = "extended", help = "Extended Access List", negatable = true) {
                     arg(
                         matcher = CliMatcher.WordArg("aclName", helpText = "Access-list name"),
+                        negatable = true,
                         executor = { ctx ->
-                            CliActionResult(newMode = CliMode.ExtNamedAclConfig(ctx.getString("aclName")))
+                            val name = ctx.getString("aclName")
+                            (ctx.device as? RouterDevice)?.aclEngine?.getOrCreate(name, com.mobiletracer.engine.l3.AclType.EXTENDED)
+                            CliActionResult(newMode = CliMode.ExtNamedAclConfig(name))
+                        },
+                        negateExecutor = { ctx ->
+                            (ctx.device as? RouterDevice)?.aclEngine?.accessLists?.remove(ctx.getString("aclName"))
+                            CliActionResult()
                         }
                     )
                 }
             }
-            keyword(name = "dhcp", help = "Configure DHCP server and relay parameters") {
-                keyword(name = "pool", help = "Configure DHCP address pool") {
+            keyword(name = "dhcp", help = "Configure DHCP server and relay parameters", negatable = true) {
+                keyword(name = "pool", help = "Configure DHCP address pool", negatable = true) {
                     arg(
                         matcher = CliMatcher.WordArg("poolName", helpText = "Pool name"),
+                        negatable = true,
                         executor = { ctx ->
-                            CliActionResult(newMode = CliMode.DhcpPoolConfig(ctx.getString("poolName")))
+                            val name = ctx.getString("poolName")
+                            (ctx.device as? RouterDevice)?.dhcpEngine?.getOrCreatePool(name)
+                            CliActionResult(newMode = CliMode.DhcpPoolConfig(name))
+                        },
+                        negateExecutor = { ctx ->
+                            (ctx.device as? RouterDevice)?.dhcpEngine?.pools?.remove(ctx.getString("poolName"))
+                            CliActionResult()
                         }
                     )
                 }
@@ -662,6 +688,7 @@ object IosCommandRegistry {
         }
 
         IosPhase4Commands.addGlobalConfigCommands(this)
+        IosPhase6Commands.addGlobalConfigCommands(this)
 
         keyword(name = "line", help = "Configure a terminal line") {
             keyword(name = "console", help = "Primary terminal line") {
@@ -700,23 +727,7 @@ object IosCommandRegistry {
         }
 
         // Routing, Policy, and QoS mode hierarchy entry points (Section 3.1)
-        keyword(name = "router", help = "Enable a routing process") {
-            keyword(name = "ospf", help = "Open Shortest Path First (OSPF)") {
-                arg(matcher = CliMatcher.IntRangeArg("pid", 1, 65535, helpText = "Process ID"), executor = { ctx ->
-                    CliActionResult(newMode = CliMode.RouterConfig("ospf", ctx.getInt("pid").toString()))
-                })
-            }
-            keyword(name = "eigrp", help = "Enhanced Interior Gateway Routing Protocol (EIGRP)") {
-                arg(matcher = CliMatcher.WordArg("instance", helpText = "AS number or virtual-instance name"), executor = { ctx ->
-                    CliActionResult(newMode = CliMode.RouterConfig("eigrp", ctx.getString("instance")))
-                })
-            }
-            keyword(name = "bgp", help = "Border Gateway Protocol (BGP)") {
-                arg(matcher = CliMatcher.IntRangeArg("asn", 1, 65535, helpText = "Autonomous system number"), executor = { ctx ->
-                    CliActionResult(newMode = CliMode.RouterConfig("bgp", ctx.getInt("asn").toString()))
-                })
-            }
-        }
+        addRouterSelectionCommand(this)
 
         keyword(name = "route-map", help = "Create route-map or enter route-map command mode") {
             arg(matcher = CliMatcher.WordArg("name", helpText = "Route map tag")) {
@@ -784,6 +795,12 @@ object IosCommandRegistry {
                 executor = { ctx ->
                     val name = ctx.getInterface("iface")
                     when {
+                        name.type == com.mobiletracer.engine.model.InterfaceType.LOOPBACK -> {
+                            val num = name.slotPort.toIntOrNull()
+                                ?: return@arg CliActionResult("% Invalid Loopback interface.", isError = true)
+                            val lo = ctx.device.getOrCreateLoopback(num)
+                            CliActionResult(newMode = CliMode.InterfaceConfig(lo.name))
+                        }
                         name.type == com.mobiletracer.engine.model.InterfaceType.VLAN -> {
                             val l3 = ctx.device as? com.mobiletracer.engine.device.MultilayerSwitchDevice
                                 ?: return@arg CliActionResult("% SVI requires a Layer 3 switch.", isError = true)
@@ -803,9 +820,74 @@ object IosCommandRegistry {
         }
     }
 
+    private fun addRouterSelectionCommand(parent: CommandNode) {
+        parent.keyword(name = "router", help = "Enable a routing process", negatable = true) {
+            keyword(name = "ospf", help = "Open Shortest Path First (OSPF)", negatable = true) {
+                arg(
+                    matcher = CliMatcher.IntRangeArg("pid", 1, 65535, helpText = "Process ID"),
+                    negatable = true,
+                    executor = { ctx ->
+                        val pid = ctx.getInt("pid")
+                        (ctx.device as? RouterDevice)?.let { r ->
+                            r.ospfEngine.enabled = true
+                            r.ospfEngine.processId = pid
+                        }
+                        CliActionResult(newMode = CliMode.RouterConfig("ospf", pid.toString()))
+                    },
+                    negateExecutor = { ctx ->
+                        (ctx.device as? RouterDevice)?.let { r ->
+                            r.ospfEngine.reset()
+                            r.routingTable.replaceDynamicRoutesFor(
+                                protocolFilter = { it.name.startsWith("OSPF") },
+                                newRoutes = emptyList()
+                            )
+                        }
+                        CliActionResult()
+                    }
+                )
+            }
+            keyword(name = "eigrp", help = "Enhanced Interior Gateway Routing Protocol (EIGRP)", negatable = true) {
+                arg(
+                    matcher = CliMatcher.WordArg("instance", helpText = "AS number or virtual-instance name"),
+                    negatable = true,
+                    executor = { ctx ->
+                        val inst = ctx.getString("instance")
+                        (ctx.device as? RouterDevice)?.let { r ->
+                            val asNum = inst.toIntOrNull()
+                            if (asNum != null) {
+                                r.eigrpEngine.enabled = true
+                                r.eigrpEngine.asn = asNum
+                                r.eigrpEngine.namedInstance = null
+                            } else {
+                                r.eigrpEngine.namedInstance = inst
+                            }
+                        }
+                        CliActionResult(newMode = CliMode.RouterConfig("eigrp", inst))
+                    },
+                    negateExecutor = { ctx ->
+                        (ctx.device as? RouterDevice)?.let { r ->
+                            r.eigrpEngine.reset()
+                            r.routingTable.replaceDynamicRoutesFor(
+                                protocolFilter = { it.name.startsWith("EIGRP") },
+                                newRoutes = emptyList()
+                            )
+                        }
+                        CliActionResult()
+                    }
+                )
+            }
+            keyword(name = "bgp", help = "Border Gateway Protocol (BGP)", negatable = true) {
+                arg(matcher = CliMatcher.IntRangeArg("asn", 1, 65535, helpText = "Autonomous system number"), executor = { ctx ->
+                    CliActionResult(newMode = CliMode.RouterConfig("bgp", ctx.getInt("asn").toString()))
+                })
+            }
+        }
+    }
+
     private fun buildInterfaceConfigTree(): CommandNode = CommandNode.root {
         addConfigExitAndEnd(this)
         addInterfaceSelectionCommand(this)
+        addRouterSelectionCommand(this)
 
         keyword(
             name = "description",
@@ -880,10 +962,12 @@ object IosCommandRegistry {
                                 )
                             }
                             forEachTargetInterface(ctx) { it.ipAddress = cfg }
+                            (ctx.device as? RouterDevice)?.triggerRoutingConvergence()
                             CliActionResult()
                         },
                         negateExecutor = { ctx ->
                             forEachTargetInterface(ctx) { it.ipAddress = null }
+                            (ctx.device as? RouterDevice)?.triggerRoutingConvergence()
                             CliActionResult()
                         }
                     )
@@ -993,6 +1077,7 @@ object IosCommandRegistry {
         }
 
         IosPhase4Commands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
+        IosPhase6Commands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
     }
 
     private fun buildVlanConfigTree(): CommandNode = CommandNode.root {
@@ -1175,7 +1260,18 @@ object IosCommandRegistry {
                 keyword(name = "unicast", help = "Address Family Modifier", executor = { ctx ->
                     val parent = ctx.session.mode as CliMode.RouterConfig
                     CliActionResult(newMode = CliMode.RouterAfConfig(parent, "ipv4 unicast"))
-                })
+                }) {
+                    keyword(name = "autonomous-system", help = "Specify Autonomous System Number") {
+                        arg(matcher = CliMatcher.IntRangeArg("asn", 1, 65535, helpText = "AS number"), executor = { ctx ->
+                            val parent = ctx.session.mode as CliMode.RouterConfig
+                            (ctx.device as? RouterDevice)?.let { r ->
+                                r.eigrpEngine.enabled = true
+                                r.eigrpEngine.asn = ctx.getInt("asn")
+                            }
+                            CliActionResult(newMode = CliMode.RouterAfConfig(parent, "ipv4 unicast as ${ctx.getInt("asn")}"))
+                        })
+                    }
+                }
             }
             keyword(name = "ipv6", help = "Address family", executor = { ctx ->
                 val parent = ctx.session.mode as CliMode.RouterConfig
@@ -1187,6 +1283,7 @@ object IosCommandRegistry {
                 })
             }
         }
+        IosPhase6Commands.addRouterConfigCommands(this)
     }
 
     private fun buildRouterAfConfigTree(): CommandNode = CommandNode.root {
@@ -1197,6 +1294,22 @@ object IosCommandRegistry {
                 CliActionResult(newMode = CliMode.RouterAfInterfaceConfig(parent, ctx.getInterface("iface")))
             })
         }
+        IosPhase6Commands.addRouterAfConfigCommands(this)
+    }
+
+    private fun buildDhcpPoolConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+        IosPhase6Commands.addDhcpPoolConfigCommands(this)
+    }
+
+    private fun buildStdNamedAclConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+        IosPhase6Commands.addStdAclConfigCommands(this)
+    }
+
+    private fun buildExtNamedAclConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+        IosPhase6Commands.addExtAclConfigCommands(this)
     }
 
     private fun buildGenericSubConfigTree(): CommandNode = CommandNode.root {

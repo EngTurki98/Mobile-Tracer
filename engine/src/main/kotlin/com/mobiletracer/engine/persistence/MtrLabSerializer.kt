@@ -212,7 +212,22 @@ object MtrLabSerializer {
                     canvasX = snap.canvasX,
                     canvasY = snap.canvasY
                 )
-                DeviceType.PC, DeviceType.LAPTOP, DeviceType.SERVER -> PcDevice(
+                DeviceType.PC, DeviceType.LAPTOP -> PcDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    deviceType = snap.deviceType,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                ).apply {
+                    if (snap.pcIpv4Address != null && snap.pcSubnetMask != null) {
+                        val ip = Ipv4Address.parse(snap.pcIpv4Address)
+                        val mask = SubnetMask.parse(snap.pcSubnetMask)
+                        val gw = snap.pcDefaultGateway?.let { Ipv4Address.parse(it) }
+                        configureIpv4(Ipv4InterfaceAddress(ip, mask), gw)
+                    }
+                }
+                DeviceType.SERVER -> com.mobiletracer.engine.device.ServerDevice(
                     id = deviceId,
                     hostname = snap.hostname,
                     macGenerator = macGenerator,
@@ -226,6 +241,20 @@ object MtrLabSerializer {
                         configureIpv4(Ipv4InterfaceAddress(ip, mask), gw)
                     }
                 }
+                DeviceType.ACCESS_POINT -> com.mobiletracer.engine.device.AccessPointDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                )
+                DeviceType.WLC -> com.mobiletracer.engine.device.WlcDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                )
                 else -> SwitchDevice(
                     id = deviceId,
                     hostname = snap.hostname,

@@ -18,13 +18,13 @@ data class PcCommandResult(
  * Authentic end-device Desktop Command Prompt (`C:\>`) bound to a live [PcDevice].
  *
  * Supported commands:
- * - `ipconfig` / `ipconfig /all`
+ * - `ipconfig` / `ipconfig /all` / `ipconfig /renew` (real DHCP DORA)
  * - `arp -a` / `arp -d`
  * - `ping <ip>` / `ping -n <count> <ip>` / `ping -t <ip>`
  * - `tracert <ip>`
+ * - `nslookup <hostname>` (real UDP 53 DNS query)
+ * - `ssh <user>@<ip> <password>` / `telnet <ip> <password>` (real TCP 22/23)
  * - `help` / `cls`
- *
- * Every network probe sends real Ethernet/ARP/IPv4/ICMP packets across the [com.mobiletracer.engine.sim.SimulationEngine].
  */
 class PcCommandPrompt(
     val pc: PcDevice
@@ -46,11 +46,6 @@ class PcCommandPrompt(
         }
     }
 
-    /**
-     * Executes a PC desktop command. For asynchronous packet-driven commands (`ping`, `tracert`),
-     * lines stream into [onAsyncLine] as real replies arrive from the simulation engine, and
-     * [onAsyncComplete] fires when finished.
-     */
     fun execute(
         rawCommand: String,
         onAsyncLine: (String) -> Unit = {},
@@ -66,26 +61,36 @@ class PcCommandPrompt(
             "help", "?" -> PcCommandResult(
                 immediateOutput = buildString {
                     appendLine("Mobile Tracer PC Command Prompt:")
-                    appendLine("  ipconfig [/all]           Display IPv4 interface configuration")
+                    appendLine("  ipconfig [/all|/renew]    Display IPv4 config or request DHCP lease")
                     appendLine("  arp -a | arp -d           Display or clear the ARP cache")
                     appendLine("  ping [-n count] [-t] IP   Send real ICMP Echo Requests")
                     appendLine("  tracert IP                Trace route using incrementing-TTL ICMP probes")
+                    appendLine("  nslookup HOST             Query configured DNS server (UDP 53)")
+                    appendLine("  ssh user@IP password      Connect via SSHv2 (TCP 22)")
+                    appendLine("  telnet IP password        Connect via Telnet (TCP 23)")
                     appendLine("  cls                       Clear screen")
                     append("  help                      Show this help message")
                 }
             )
             "cls", "clear" -> PcCommandResult(clearScreen = true)
-            "ipconfig" -> handleIpConfig(tokens.drop(1))
+            "ipconfig" -> handleIpConfig(tokens.drop(1), onAsyncLine, onAsyncComplete)
             "arp" -> handleArp(tokens.drop(1))
             "ping" -> handlePing(tokens.drop(1), onAsyncLine, onAsyncComplete)
             "tracert", "traceroute" -> handleTracert(tokens.drop(1), onAsyncLine, onAsyncComplete)
+            "nslookup" -> handleNslookup(tokens.drop(1), onAsyncLine, onAsyncComplete)
+            "ssh" -> handleSsh(tokens.drop(1), onAsyncLine, onAsyncComplete)
+            "telnet" -> handleTelnet(tokens.drop(1), onAsyncLine, onAsyncComplete)
             else -> PcCommandResult(
                 immediateOutput = "'${tokens[0]}' is not recognized as an internal or external command."
             )
         }
     }
 
-    private fun handleIpConfig(args: List<String>): PcCommandResult {
+    private fun handleIpConfig(
+        args: List<String>,
+        onAsyncLine: (String) -> Unit,
+        onAsyncComplete: () -> Unit
+    ): PcCommandResult {
         if (args.isEmpty()) {
             return PcCommandResult(
                 immediateOutput = buildString {
@@ -99,7 +104,84 @@ class PcCommandPrompt(
         if (args.size == 1 && args[0].equals("/all", ignoreCase = true)) {
             return PcCommandResult(immediateOutput = pc.formatIpConfig().trimEnd())
         }
-        return PcCommandResult(immediateOutput = "Usage: ipconfig [/all]")
+        if (args.size == 1 && args[0].equals("/renew", ignoreCase = true)) {
+            if (pc.topology?.engine == null) {
+                return PcCommandResult(immediateOutput = "PC is not connected to a simulation engine.")
+            }
+            pc.requestDhcpLease { lease ->
+                if (lease != null) {
+                    onAsyncLine("DHCP Lease Acquired:")
+                    onAsyncLine(pc.formatIpConfig().trimEnd())
+                } else {
+                    onAsyncLine("DHCP request failed. No DHCP server responded.")
+                }
+                onAsyncComplete()
+            }
+            return PcCommandResult(immediateOutput = "Requesting IPv4 address via DHCP...", isAsyncRunning = true)
+        }
+        return PcCommandResult(immediateOutput = "Usage: ipconfig [/all | /renew]")
+    }
+
+    private fun handleNslookup(
+        args: List<String>,
+        onAsyncLine: (String) -> Unit,
+        onAsyncComplete: () -> Unit
+    ): PcCommandResult {
+        if (args.size != 1) {
+            return PcCommandResult(immediateOutput = "Usage: nslookup <hostname>")
+        }
+        val server = pc.dnsServer
+            ?: return PcCommandResult(immediateOutput = "DNS request failed: no DNS server configured.")
+        val host = args[0]
+        pc.nslookup(host) { resolved ->
+            onAsyncLine("Server:  $server")
+            if (resolved != null) {
+                onAsyncLine("Name:    $host")
+                onAsyncLine("Address: $resolved")
+            } else {
+                onAsyncLine("*** $server can't find $host: Non-existent domain")
+            }
+            onAsyncComplete()
+        }
+        return PcCommandResult(immediateOutput = "Resolving $host via $server...", isAsyncRunning = true)
+    }
+
+    private fun handleSsh(
+        args: List<String>,
+        onAsyncLine: (String) -> Unit,
+        onAsyncComplete: () -> Unit
+    ): PcCommandResult {
+        if (args.size < 2 || !args[0].contains('@')) {
+            return PcCommandResult(immediateOutput = "Usage: ssh <username>@<ip> <password>")
+        }
+        val user = args[0].substringBefore('@')
+        val ipStr = args[0].substringAfter('@')
+        val targetIp = Ipv4Address.parseOrNull(ipStr)
+            ?: return PcCommandResult(immediateOutput = "Invalid target IPv4 address '$ipStr'.")
+        val password = args[1]
+        pc.connectSsh(targetIp, user, password) { ok, msg ->
+            onAsyncLine(if (ok) "SSHv2 session established: $msg" else "SSHv2 failed: $msg")
+            onAsyncComplete()
+        }
+        return PcCommandResult(immediateOutput = "Connecting via SSHv2 to $user@$targetIp...", isAsyncRunning = true)
+    }
+
+    private fun handleTelnet(
+        args: List<String>,
+        onAsyncLine: (String) -> Unit,
+        onAsyncComplete: () -> Unit
+    ): PcCommandResult {
+        if (args.size < 2) {
+            return PcCommandResult(immediateOutput = "Usage: telnet <ip> <password>")
+        }
+        val targetIp = Ipv4Address.parseOrNull(args[0])
+            ?: return PcCommandResult(immediateOutput = "Invalid target IPv4 address '${args[0]}'.")
+        val password = args[1]
+        pc.connectTelnet(targetIp, "", password) { ok, msg ->
+            onAsyncLine(if (ok) "Telnet session established: $msg" else "Telnet failed: $msg")
+            onAsyncComplete()
+        }
+        return PcCommandResult(immediateOutput = "Trying $targetIp (port 23)...", isAsyncRunning = true)
     }
 
     private fun handleArp(args: List<String>): PcCommandResult {

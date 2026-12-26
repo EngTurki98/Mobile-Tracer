@@ -98,6 +98,83 @@ abstract class CiscoIosDevice(
     var domainName: String? = null
     var bannerMotd: String? = null
     var ipRoutingEnabled: Boolean = deviceType == DeviceType.ROUTER
+    var ipv6UnicastRouting: Boolean = false
+    var rsaKeyModulusBits: Int? = null
+
+    val isSshV2Enabled: Boolean
+        get() = !domainName.isNullOrBlank() && (rsaKeyModulusBits ?: 0) >= 768
+
+    fun authenticateVty(protocol: String, username: String, password: String): Pair<Boolean, String> {
+        val vty = lines.values.firstOrNull { it.key.type == LineType.VTY }
+            ?: return false to "No VTY lines configured"
+        val protoLower = protocol.lowercase()
+        if (protoLower == "ssh" && !isSshV2Enabled) {
+            return false to "SSHv2 not enabled (configure 'ip domain-name' and 'crypto key generate rsa modulus 1024')"
+        }
+        val allowedTransports = vty.transportInput
+        val transportAllowed = when {
+            allowedTransports.isEmpty() -> true // Default Cisco IOS allows telnet/ssh unless restricted
+            "none" in allowedTransports -> false
+            "all" in allowedTransports -> true
+            else -> protoLower in allowedTransports
+        }
+        if (!transportAllowed) {
+            return false to "Connection refused by VTY transport input (${allowedTransports.joinToString(" ")})"
+        }
+        return when (vty.loginMode) {
+            LoginMode.LOCAL -> {
+                val user = localUsers[username]
+                val ok = when {
+                    user == null -> false
+                    user.secret != null -> verifySecret(password, user.secret)
+                    user.password != null -> password == user.password
+                    else -> false
+                }
+                if (ok) true to "Authenticated via $protocol as $username" else false to "Authentication failed"
+            }
+            LoginMode.PASSWORD -> {
+                if (vty.password != null && password == vty.password) {
+                    true to "Authenticated via $protocol"
+                } else {
+                    false to "Invalid VTY password"
+                }
+            }
+            LoginMode.NONE -> false to "Password required, but none set on VTY"
+        }
+    }
+
+    fun getOrCreateLoopback(number: Int): NetworkInterface {
+        val name = InterfaceName(com.mobiletracer.engine.model.InterfaceType.LOOPBACK, number.toString())
+        _interfaces[name]?.let { return it }
+        val lo = NetworkInterface(
+            deviceId = id,
+            name = name,
+            macAddress = nextModuleMacAddress(),
+            maxSpeed = LinkSpeed.MBPS_1000,
+            mediaRole = MediaRole.MDI,
+            initialAdminState = AdminState.UP,
+            autoMdixEnabled = true,
+            isSwitchport = false
+        ).apply {
+            lineStatus = com.mobiletracer.engine.physical.LineStatus.UP
+            protocolStatus = com.mobiletracer.engine.physical.ProtocolStatus.UP
+        }
+        registerInterface(lo)
+        return lo
+    }
+
+    fun formatIpv6InterfaceBrief(): String = buildString {
+        for (iface in _interfaces.values.sortedBy { it.name }) {
+            val status = if (iface.isUpUp) "up/up" else iface.ciscoStatusString
+            appendLine("${iface.name.canonical.padEnd(22)} [$status]")
+            if (iface.ipv6Address != null) {
+                appendLine("    ${iface.linkLocalIpv6.toCompressedString()}")
+                appendLine("    ${iface.ipv6Address}")
+            } else {
+                appendLine("    unassigned")
+            }
+        }
+    }.trimEnd()
 
     val vlans: MutableMap<VlanId, VlanConfig> = linkedMapOf(
         VlanId.DEFAULT to VlanConfig(VlanId.DEFAULT, "default", active = true)

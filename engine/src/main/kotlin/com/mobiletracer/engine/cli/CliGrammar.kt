@@ -256,6 +256,10 @@ internal object InterfaceArgMatcher {
         allowSubinterface: Boolean
     ): Boolean {
         if (device.getInterface(candidate) != null) return true
+        if (allowSubinterface && candidate.type == InterfaceType.LOOPBACK) {
+            val num = candidate.slotPort.toIntOrNull()
+            return num != null && num >= 0
+        }
         if (allowSubinterface && candidate.type == InterfaceType.VLAN && device is com.mobiletracer.engine.device.MultilayerSwitchDevice) {
             val vid = candidate.slotPort.toIntOrNull()
             return vid != null && vid in 1..4094
@@ -270,8 +274,7 @@ internal object InterfaceArgMatcher {
 
     fun isPartialInterfacePrefix(text: String, device: CiscoIosDevice): List<String> {
         val lower = text.lowercase()
-        val matchingTypes = device.interfaces.keys
-            .map { it.type.canonicalPrefix }
+        val matchingTypes = (device.interfaces.keys.map { it.type.canonicalPrefix } + listOf("Loopback"))
             .distinct()
             .filter { it.lowercase().startsWith(lower) }
         if (matchingTypes.isNotEmpty()) return matchingTypes

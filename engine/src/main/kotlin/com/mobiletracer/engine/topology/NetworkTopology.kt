@@ -147,8 +147,8 @@ class NetworkTopology {
         val ifaceA = deviceA.getInterface(link.endpointAInterface) ?: return
         val ifaceB = deviceB.getInterface(link.endpointBInterface) ?: return
 
-        val wasUpA = ifaceA.isUpUp
-        val wasUpB = ifaceB.isUpUp
+        val wasUpA = ifaceA.lineStatus == LineStatus.UP && ifaceA.protocolStatus == ProtocolStatus.UP
+        val wasUpB = ifaceB.lineStatus == LineStatus.UP && ifaceB.protocolStatus == ProtocolStatus.UP
 
         val result = VirtualLink.negotiate(
             poweredA = deviceA.poweredOn,

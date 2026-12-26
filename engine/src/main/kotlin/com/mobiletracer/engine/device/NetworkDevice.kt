@@ -212,7 +212,7 @@ abstract class NetworkDevice(
      * Transmits an [EthernetFrame] out of [egressInterface] onto its attached [com.mobiletracer.engine.physical.VirtualLink].
      * Returns `true` if successfully queued on the wire, or `false` if dropped at Layer 1.
      */
-    protected fun transmitFrame(
+    protected open fun transmitFrame(
         egressInterface: InterfaceName,
         frame: EthernetFrame,
         traceSummary: String

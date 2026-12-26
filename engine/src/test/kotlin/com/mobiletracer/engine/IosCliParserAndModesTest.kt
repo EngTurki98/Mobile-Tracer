@@ -110,9 +110,9 @@ class IosCliParserAndModesTest {
         assertEquals("show", inlineSh.output)
         assertEquals("sh", inlineSh.restoredBuffer)
 
-        // Inline help: `show i?` -> `interfaces  ip`
+        // Inline help: `show i?` -> `interfaces  ip  ipv6`
         val inlineShowI = cli.help("show i?")
-        assertEquals("interfaces  ip", inlineShowI.output)
+        assertEquals("interfaces  ip  ipv6", inlineShowI.output)
         assertEquals("show i", inlineShowI.restoredBuffer)
 
         // Spaced help: `show ip ?` -> lists arp & interface with Cisco descriptions

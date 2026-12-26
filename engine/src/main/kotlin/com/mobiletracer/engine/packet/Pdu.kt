@@ -109,8 +109,10 @@ enum class IpProtocol(val number: Int, val displayName: String) {
     TCP(6, "TCP (6)"),
     UDP(17, "UDP (17)"),
     GRE(47, "GRE (47)"),
+    ESP(50, "ESP (50)"),
     EIGRP(88, "EIGRP (88)"),
-    OSPF(89, "OSPF (89)")
+    OSPF(89, "OSPF (89)"),
+    VRRP(112, "VRRP (112)")
 }
 
 /**
@@ -176,6 +178,285 @@ data class IcmpPacket(
                     put("Original Dst IP", embeddedHeader.dstIp.toDottedDecimal())
                 }
             }
+        )
+    )
+}
+
+@Serializable
+data class TcpPacket(
+    val srcPort: Int,
+    val dstPort: Int,
+    val seqNum: Long = 1L,
+    val ackNum: Long = 0L,
+    val syn: Boolean = false,
+    val ack: Boolean = false,
+    val fin: Boolean = false,
+    val rst: Boolean = false,
+    val appProtocol: String = "TCP",
+    val appSummary: String = ""
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.TCP
+    override val sizeBytes: Int get() = 20 + appSummary.length
+    override val protocolTag: String get() = appProtocol
+
+    override fun toOsiDetails(): List<OsiLayerDetail> {
+        val flags = buildList {
+            if (syn) add("SYN")
+            if (ack) add("ACK")
+            if (fin) add("FIN")
+            if (rst) add("RST")
+        }.joinToString(",")
+        return listOf(
+            OsiLayerDetail(
+                layer = OsiLayer.LAYER_4_TRANSPORT,
+                protocol = "TCP",
+                summary = "$srcPort -> $dstPort [$flags] $appSummary".trim(),
+                fields = mapOf(
+                    "Source Port" to srcPort.toString(),
+                    "Destination Port" to dstPort.toString(),
+                    "Flags" to flags.ifEmpty { "NONE" },
+                    "Seq / Ack" to "$seqNum / $ackNum"
+                )
+            )
+        )
+    }
+}
+
+@Serializable
+sealed interface UdpAppPayload {
+    val protocolTag: String
+    val sizeBytes: Int
+    fun toOsiDetail(): OsiLayerDetail
+}
+
+@Serializable
+enum class DhcpMessageType {
+    DISCOVER, OFFER, REQUEST, ACK, NAK, RELEASE
+}
+
+@Serializable
+data class DhcpPayload(
+    val messageType: DhcpMessageType,
+    val transactionId: Int,
+    val clientMac: MacAddress,
+    val offeredOrRequestedIp: Ipv4Address = Ipv4Address.UNSPECIFIED,
+    val subnetMask: String? = null,
+    val gatewayIp: Ipv4Address? = null,
+    val dnsServerIp: Ipv4Address? = null,
+    val serverIp: Ipv4Address = Ipv4Address.UNSPECIFIED,
+    val relayAgentIp: Ipv4Address = Ipv4Address.UNSPECIFIED
+) : UdpAppPayload {
+    override val protocolTag: String get() = "DHCP"
+    override val sizeBytes: Int get() = 300
+    override fun toOsiDetail(): OsiLayerDetail = OsiLayerDetail(
+        layer = OsiLayer.LAYER_7_APPLICATION,
+        protocol = "DHCP",
+        summary = "DHCP $messageType xid=$transactionId ip=$offeredOrRequestedIp giaddr=$relayAgentIp",
+        fields = buildMap {
+            put("Message Type", messageType.name)
+            put("Client MAC", clientMac.toCiscoString())
+            put("Your/Req IP", offeredOrRequestedIp.toDottedDecimal())
+            if (subnetMask != null) put("Subnet Mask", subnetMask)
+            if (gatewayIp != null) put("Default Router", gatewayIp.toDottedDecimal())
+            if (dnsServerIp != null) put("DNS Server", dnsServerIp.toDottedDecimal())
+            if (!relayAgentIp.isUnspecified) put("Relay GIADDR", relayAgentIp.toDottedDecimal())
+        }
+    )
+}
+
+@Serializable
+data class DnsPayload(
+    val queryId: Int,
+    val isResponse: Boolean,
+    val hostname: String,
+    val resolvedIp: Ipv4Address? = null
+) : UdpAppPayload {
+    override val protocolTag: String get() = "DNS"
+    override val sizeBytes: Int get() = 48 + hostname.length
+    override fun toOsiDetail(): OsiLayerDetail = OsiLayerDetail(
+        layer = OsiLayer.LAYER_7_APPLICATION,
+        protocol = "DNS",
+        summary = if (isResponse) "DNS Answer $hostname -> ${resolvedIp ?: "NXDOMAIN"}" else "DNS Query A $hostname",
+        fields = mapOf(
+            "Query ID" to queryId.toString(),
+            "Type" to if (isResponse) "Response" else "Query (A)",
+            "Name" to hostname,
+            "Address" to (resolvedIp?.toDottedDecimal() ?: "None")
+        )
+    )
+}
+
+@Serializable
+data class HsrpPayload(
+    val version: Int,
+    val groupId: Int,
+    val priority: Int,
+    val state: String,
+    val virtualIp: Ipv4Address,
+    val senderIp: Ipv4Address,
+    val preempt: Boolean
+) : UdpAppPayload {
+    override val protocolTag: String get() = "HSRP"
+    override val sizeBytes: Int get() = 20
+    override fun toOsiDetail(): OsiLayerDetail = OsiLayerDetail(
+        layer = OsiLayer.LAYER_7_APPLICATION,
+        protocol = "HSRPv$version",
+        summary = "HSRP grp=$groupId prio=$priority state=$state vip=$virtualIp",
+        fields = mapOf(
+            "Version" to version.toString(),
+            "Group" to groupId.toString(),
+            "Priority" to priority.toString(),
+            "State" to state,
+            "Virtual IP" to virtualIp.toDottedDecimal(),
+            "Sender IP" to senderIp.toDottedDecimal()
+        )
+    )
+}
+
+@Serializable
+data class UdpPacket(
+    val srcPort: Int,
+    val dstPort: Int,
+    val appPayload: UdpAppPayload? = null,
+    val rawDescription: String = ""
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.UDP
+    override val sizeBytes: Int get() = 8 + (appPayload?.sizeBytes ?: rawDescription.length)
+    override val protocolTag: String get() = appPayload?.protocolTag ?: "UDP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = buildList {
+        add(
+            OsiLayerDetail(
+                layer = OsiLayer.LAYER_4_TRANSPORT,
+                protocol = "UDP",
+                summary = "UDP $srcPort -> $dstPort (${protocolTag})",
+                fields = mapOf(
+                    "Source Port" to srcPort.toString(),
+                    "Destination Port" to dstPort.toString(),
+                    "Length" to "$sizeBytes bytes"
+                )
+            )
+        )
+        if (appPayload != null) add(appPayload.toOsiDetail())
+    }
+}
+
+@Serializable
+enum class OspfPacketType { HELLO, DBD, LSR, LSU, LSACK }
+
+@Serializable
+data class OspfLinkAdvertisement(
+    val networkIp: Ipv4Address,
+    val prefixLength: Int,
+    val metricCost: Int,
+    val neighborRouterId: Ipv4Address? = null,
+    val isInterArea: Boolean = false,
+    val isExternal: Boolean = false,
+    val externalMetricType: Int = 2,
+    val areaId: Int = 0
+)
+
+@Serializable
+data class OspfPacket(
+    val type: OspfPacketType,
+    val routerId: Ipv4Address,
+    val areaId: Int,
+    val helloIntervalSec: Int = 10,
+    val deadIntervalSec: Int = 40,
+    val priority: Int = 1,
+    val designatedRouter: Ipv4Address = Ipv4Address.UNSPECIFIED,
+    val backupDesignatedRouter: Ipv4Address = Ipv4Address.UNSPECIFIED,
+    val seenNeighbors: List<Ipv4Address> = emptyList(),
+    val authKey: String? = null,
+    val isStubArea: Boolean = false,
+    val isNssaArea: Boolean = false,
+    val lsas: Map<Ipv4Address, List<OspfLinkAdvertisement>> = emptyMap()
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.OSPF
+    override val sizeBytes: Int get() = 48 + lsas.size * 24
+    override val protocolTag: String get() = "OSPF"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_3_NETWORK,
+            protocol = "OSPFv2",
+            summary = "OSPF ${type.name} RID=$routerId Area=$areaId (${lsas.size} LSAs)",
+            fields = mapOf(
+                "Message Type" to type.name,
+                "Router ID" to routerId.toDottedDecimal(),
+                "Area ID" to areaId.toString(),
+                "Priority" to priority.toString(),
+                "DR / BDR" to "$designatedRouter / $backupDesignatedRouter",
+                "Seen Neighbors" to seenNeighbors.joinToString { it.toDottedDecimal() }
+            )
+        )
+    )
+}
+
+@Serializable
+enum class EigrpPacketType { HELLO, UPDATE, QUERY, REPLY, ACK }
+
+@Serializable
+data class EigrpRouteEntry(
+    val network: Ipv4Address,
+    val prefixLength: Int,
+    val reportedDistance: Long,
+    val minBandwidthKbps: Long,
+    val totalDelayTensUsec: Long,
+    val isExternal: Boolean = false,
+    val routeTag: Int = 0
+)
+
+@Serializable
+data class EigrpPacket(
+    val type: EigrpPacketType,
+    val asn: Int,
+    val routerId: Ipv4Address,
+    val holdTimeSec: Int = 15,
+    val routes: List<EigrpRouteEntry> = emptyList()
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.EIGRP
+    override val sizeBytes: Int get() = 40 + routes.size * 28
+    override val protocolTag: String get() = "EIGRP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_3_NETWORK,
+            protocol = "EIGRP",
+            summary = "EIGRP AS $asn ${type.name} RID=$routerId (${routes.size} routes)",
+            fields = mapOf(
+                "Opcode" to type.name,
+                "Autonomous System" to asn.toString(),
+                "Router ID" to routerId.toDottedDecimal(),
+                "Hold Time" to "${holdTimeSec}s",
+                "Routes Advertised" to routes.size.toString()
+            )
+        )
+    )
+}
+
+@Serializable
+data class VrrpPacket(
+    val groupId: Int,
+    val priority: Int,
+    val virtualIp: Ipv4Address,
+    val senderIp: Ipv4Address
+) : L3Payload {
+    override val ipProtocol: IpProtocol get() = IpProtocol.VRRP
+    override val sizeBytes: Int get() = 24
+    override val protocolTag: String get() = "VRRP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_3_NETWORK,
+            protocol = "VRRP",
+            summary = "VRRP grp=$groupId prio=$priority vip=$virtualIp",
+            fields = mapOf(
+                "VRID" to groupId.toString(),
+                "Priority" to priority.toString(),
+                "Virtual IP" to virtualIp.toDottedDecimal(),
+                "Master IP" to senderIp.toDottedDecimal()
+            )
         )
     )
 }
