@@ -103,6 +103,7 @@ import com.mobiletracer.app.ui.labs.LabGraderDialog
 import com.mobiletracer.app.ui.physical.PhysicalRackDialog
 import com.mobiletracer.app.ui.projects.ProjectsAndLabsScreen
 import com.mobiletracer.app.ui.theme.MobileTracerTheme
+import com.mobiletracer.app.ui.tools.NetworkToolsCenterScreen
 import com.mobiletracer.app.viewmodel.AppNavTab
 import com.mobiletracer.app.viewmodel.DeviceNodeUi
 import com.mobiletracer.app.viewmodel.TopologyViewModel
@@ -120,6 +121,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val viewModel: TopologyViewModel = viewModel()
             val state by viewModel.uiState.collectAsState()
+            var pendingExportReportText by remember { mutableStateOf("") }
 
             val exportMtrLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -139,13 +141,25 @@ class MainActivity : ComponentActivity() {
                 if (uri != null) viewModel.exportCaptureToPcapUri(uri)
             }
 
+            val exportReportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/plain")
+            ) { uri ->
+                if (uri != null && pendingExportReportText.isNotEmpty()) {
+                    viewModel.exportTextReportToUri(uri, pendingExportReportText)
+                }
+            }
+
             MobileTracerTheme(darkTheme = state.darkMode) {
                 MobileTracerWorkspaceScreen(
                     state = state,
                     viewModel = viewModel,
                     onExportMtr = { exportMtrLauncher.launch("${state.labName}.mtr") },
                     onImportMtr = { importMtrLauncher.launch(arrayOf("*/*")) },
-                    onExportPcap = { exportPcapLauncher.launch("${state.labName}_capture.pcap") }
+                    onExportPcap = { exportPcapLauncher.launch("${state.labName}_capture.pcap") },
+                    onExportTextReport = { suggestedName, content ->
+                        pendingExportReportText = content
+                        exportReportLauncher.launch(suggestedName)
+                    }
                 )
             }
         }
@@ -159,7 +173,8 @@ private fun MobileTracerWorkspaceScreen(
     viewModel: TopologyViewModel,
     onExportMtr: () -> Unit,
     onImportMtr: () -> Unit,
-    onExportPcap: () -> Unit
+    onExportPcap: () -> Unit,
+    onExportTextReport: (String, String) -> Unit
 ) {
     var showLabDialog by remember { mutableStateOf(false) }
     var showGuidedLibraryDialog by remember { mutableStateOf(false) }
@@ -203,6 +218,13 @@ private fun MobileTracerWorkspaceScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { viewModel.selectNavTab(AppNavTab.PROJECTS) }) {
+                        Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = "Projects & Labs Hub",
+                            tint = if (state.activeNavTab == AppNavTab.PROJECTS) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = { showGuidedLibraryDialog = true }) {
                         Icon(
                             imageVector = Icons.Default.School,
@@ -305,6 +327,12 @@ private fun MobileTracerWorkspaceScreen(
                     label = { Text("CLI", fontSize = 10.sp, maxLines = 1) }
                 )
                 NavigationBarItem(
+                    selected = state.activeNavTab == AppNavTab.TOOLS,
+                    onClick = { viewModel.selectNavTab(AppNavTab.TOOLS) },
+                    icon = { Icon(Icons.Default.Tune, contentDescription = "Network Tools") },
+                    label = { Text("Tools", fontSize = 10.sp, maxLines = 1) }
+                )
+                NavigationBarItem(
                     selected = state.activeNavTab == AppNavTab.CAPTURE,
                     onClick = { viewModel.selectNavTab(AppNavTab.CAPTURE) },
                     icon = { Icon(Icons.Default.NetworkCheck, contentDescription = "Capture") },
@@ -315,12 +343,6 @@ private fun MobileTracerWorkspaceScreen(
                     onClick = { viewModel.selectNavTab(AppNavTab.ENGINEER) },
                     icon = { Icon(Icons.Default.Build, contentDescription = "Engineer") },
                     label = { Text("Engineer", fontSize = 10.sp, maxLines = 1) }
-                )
-                NavigationBarItem(
-                    selected = state.activeNavTab == AppNavTab.PROJECTS,
-                    onClick = { viewModel.selectNavTab(AppNavTab.PROJECTS) },
-                    icon = { Icon(Icons.Default.Folder, contentDescription = "Projects") },
-                    label = { Text("Projects", fontSize = 10.sp, maxLines = 1) }
                 )
             }
         }
@@ -576,6 +598,15 @@ private fun MobileTracerWorkspaceScreen(
                         state = state,
                         sheetDevice = sheetDevice,
                         viewModel = viewModel,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                AppNavTab.TOOLS -> {
+                    NetworkToolsCenterScreen(
+                        state = state,
+                        viewModel = viewModel,
+                        onExportTextReport = onExportTextReport,
                         modifier = Modifier.fillMaxSize()
                     )
                 }

@@ -57,6 +57,22 @@ import com.mobiletracer.engine.sim.SimMode
 import com.mobiletracer.engine.sim.SimulationEngine
 import com.mobiletracer.engine.sim.SimulationPacketHop
 import com.mobiletracer.engine.sim.SimulationSnapshot
+import com.mobiletracer.app.ui.tools.NetworkToolId
+import com.mobiletracer.engine.toolkit.ArpLookupRow
+import com.mobiletracer.engine.toolkit.DiagnosticsAndProtocolToolkit
+import com.mobiletracer.engine.toolkit.InterfaceRangeResult
+import com.mobiletracer.engine.toolkit.IpAddressingToolkit
+import com.mobiletracer.engine.toolkit.IpPlanEntry
+import com.mobiletracer.engine.toolkit.MacLocationRow
+import com.mobiletracer.engine.toolkit.PoeDeviceLoad
+import com.mobiletracer.engine.toolkit.PortCheckReport
+import com.mobiletracer.engine.toolkit.SimulatedDnsReport
+import com.mobiletracer.engine.toolkit.SimulatedPingReport
+import com.mobiletracer.engine.toolkit.SimulatedTracerouteReport
+import com.mobiletracer.engine.toolkit.TopologyResilienceReport
+import com.mobiletracer.engine.toolkit.TrunkAnalysisResult
+import com.mobiletracer.engine.toolkit.VlanAndCiscoConfigToolkit
+import com.mobiletracer.engine.toolkit.WirelessFiberCapacityToolkit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,6 +84,7 @@ import kotlinx.coroutines.launch
 enum class AppNavTab(val label: String) {
     TOPOLOGY("Topology"),
     CLI("CLI"),
+    TOOLS("Tools"),
     CAPTURE("Capture"),
     ENGINEER("Engineer"),
     PROJECTS("Projects")
@@ -185,6 +202,14 @@ data class CableDraftState(
 
 data class WorkspaceUiState(
     val activeNavTab: AppNavTab = AppNavTab.TOPOLOGY,
+    val activeNetworkToolId: NetworkToolId? = null,
+    val favoriteTools: Set<NetworkToolId> = setOf(
+        NetworkToolId.IPV4_SUBNET,
+        NetworkToolId.VLSM_ALLOCATOR,
+        NetworkToolId.TRUNK_ANALYZER,
+        NetworkToolId.SIM_PING
+    ),
+    val recentTools: List<NetworkToolId> = emptyList(),
     val labName: String = "Starter Campus LAN",
     val snapshot: SimulationSnapshot = SimulationSnapshot(mode = SimMode.REALTIME),
     val devices: List<DeviceNodeUi> = emptyList(),
@@ -2283,6 +2308,129 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             )
         }
     }
+
+    // --- v2.1: Network Engineer Toolkit Center & Live Topology Integration ---
+
+    fun openNetworkTool(tool: NetworkToolId?) {
+        _uiState.update { state ->
+            val updatedRecents = if (tool != null) {
+                (listOf(tool) + state.recentTools.filterNot { it == tool }).take(6)
+            } else {
+                state.recentTools
+            }
+            state.copy(
+                activeNetworkToolId = tool,
+                recentTools = updatedRecents
+            )
+        }
+    }
+
+    fun toggleFavoriteTool(tool: NetworkToolId) {
+        _uiState.update { state ->
+            val favs = if (tool in state.favoriteTools) state.favoriteTools - tool else state.favoriteTools + tool
+            state.copy(favoriteTools = favs)
+        }
+    }
+
+    fun showBanner(message: String) {
+        _uiState.update { it.copy(statusBanner = message) }
+    }
+
+    fun exportTextReportToUri(uri: Uri, content: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bytes = content.toByteArray(Charsets.UTF_8)
+            val ok = storage.exportToUri(uri, bytes)
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (ok) "Exported report (${bytes.size} bytes)" else "Failed to export report"
+                )
+            }
+        }
+    }
+
+    fun extractLiveIpPlan(): List<IpPlanEntry> =
+        engine.withEngineLock { IpAddressingToolkit.extractPlanFromTopology(engine) }
+
+    fun inspectLiveTrunks(): List<Pair<String, TrunkAnalysisResult>> =
+        engine.withEngineLock { VlanAndCiscoConfigToolkit.inspectLiveTrunksFromTopology(engine) }
+
+    fun generateInterfaceRange(rawPorts: String, validateDeviceId: DeviceId?): Result<InterfaceRangeResult> =
+        engine.withEngineLock {
+            val dev = validateDeviceId?.let { engine.topology.getDevice(it) as? CiscoIosDevice }
+            VlanAndCiscoConfigToolkit.generateInterfaceRange(listOf(rawPorts), dev)
+        }
+
+    fun pullRunningConfig(deviceId: DeviceId): Pair<String, CiscoHardwareModel?> =
+        engine.withEngineLock {
+            val dev = engine.topology.getDevice(deviceId) as? CiscoIosDevice
+            if (dev != null) dev.generateRunningConfig() to dev.hardwareModel else "" to null
+        }
+
+    fun pullStartupConfig(deviceId: DeviceId): String =
+        engine.withEngineLock {
+            val dev = engine.topology.getDevice(deviceId) as? CiscoIosDevice
+            dev?.startupConfig.orEmpty()
+        }
+
+    fun runReadOnlyShowCommand(deviceId: DeviceId, command: String): String =
+        engine.withEngineLock {
+            val dev = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@withEngineLock ""
+            val mode = dev.cli.mode
+            when {
+                mode is com.mobiletracer.engine.cli.CliMode.UserExec -> {
+                    dev.cli.execute("enable")
+                    dev.cli.execute(command).output
+                }
+                mode is com.mobiletracer.engine.cli.CliMode.PrivilegedExec -> dev.cli.execute(command).output
+                else -> dev.cli.execute("do $command").output
+            }
+        }
+
+    fun runToolkitPing(
+        srcId: DeviceId,
+        target: String,
+        count: Int = 4,
+        packetSize: Int = 64
+    ): Result<SimulatedPingReport> {
+        val res = DiagnosticsAndProtocolToolkit.runSimulatedPing(engine, srcId, target, count, packetSize)
+        publishTopologyState()
+        return res
+    }
+
+    fun runToolkitTraceroute(srcId: DeviceId, target: String): Result<SimulatedTracerouteReport> {
+        val res = DiagnosticsAndProtocolToolkit.runSimulatedTraceroute(engine, srcId, target)
+        publishTopologyState()
+        return res
+    }
+
+    fun runToolkitDnsLookup(srcId: DeviceId, host: String, type: String): Result<SimulatedDnsReport> {
+        val res = DiagnosticsAndProtocolToolkit.runSimulatedDnsLookup(engine, srcId, host, type)
+        publishTopologyState()
+        return res
+    }
+
+    fun lookupLiveArp(filter: String): List<ArpLookupRow> =
+        DiagnosticsAndProtocolToolkit.lookupArpAcrossTopology(engine, filter)
+
+    fun locateLiveMac(filter: String): List<MacLocationRow> =
+        DiagnosticsAndProtocolToolkit.locateMacAcrossSwitches(engine, filter)
+
+    fun runToolkitPortCheck(
+        srcId: DeviceId,
+        dstId: DeviceId,
+        proto: String,
+        port: Int
+    ): Result<PortCheckReport> {
+        val res = DiagnosticsAndProtocolToolkit.checkSimulatedPort(engine, srcId, dstId, proto, port)
+        publishTopologyState()
+        return res
+    }
+
+    fun extractLivePoeLoads(): List<PoeDeviceLoad> =
+        engine.withEngineLock { WirelessFiberCapacityToolkit.extractPoeLoadsFromTopology(engine) }
+
+    fun analyzeLiveResilience(): TopologyResilienceReport =
+        WirelessFiberCapacityToolkit.analyzeTopologyResilience(engine)
 
     private fun snapCoordinate(value: Float): Float {
         if (!_uiState.value.snapToGrid) return value

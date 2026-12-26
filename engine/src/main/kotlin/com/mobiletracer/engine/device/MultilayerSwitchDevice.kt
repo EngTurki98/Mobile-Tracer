@@ -398,6 +398,7 @@ class MultilayerSwitchDevice(
         payloadBytes: Int = 72,
         timeoutMs: Long = 2_000L,
         intervalMs: Long = 200L,
+        onProbeComplete: (PingProbeResult) -> Unit = {},
         onSessionComplete: (PingSummary) -> Unit = {}
     ): PingSession {
         val sim = requireNotNull(engine) { "L3 Switch ${id.value} not attached to SimulationEngine" }
@@ -409,6 +410,7 @@ class MultilayerSwitchDevice(
             payloadBytes = payloadBytes,
             timeoutMs = timeoutMs,
             intervalMs = intervalMs,
+            onProbeComplete = onProbeComplete,
             onSessionComplete = {
                 activePings.remove(sessionId)
                 onSessionComplete(it)
