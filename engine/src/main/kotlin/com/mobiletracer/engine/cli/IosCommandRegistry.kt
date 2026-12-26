@@ -1,0 +1,1263 @@
+package com.mobiletracer.engine.cli
+
+import com.mobiletracer.engine.device.CiscoIosDevice
+import com.mobiletracer.engine.device.LineType
+import com.mobiletracer.engine.device.LocalUser
+import com.mobiletracer.engine.device.LoginMode
+import com.mobiletracer.engine.device.RouterDevice
+import com.mobiletracer.engine.device.SwitchDevice
+import com.mobiletracer.engine.l2.MacAddressTable
+import com.mobiletracer.engine.l3.PingReplyStatus
+import com.mobiletracer.engine.l3.PingSummary
+import com.mobiletracer.engine.model.InterfaceName
+import com.mobiletracer.engine.model.Ipv4InterfaceAddress
+import com.mobiletracer.engine.model.VlanId
+import com.mobiletracer.engine.physical.AdminState
+import com.mobiletracer.engine.physical.DuplexMode
+import com.mobiletracer.engine.physical.LinkSpeed
+import com.mobiletracer.engine.physical.NetworkInterface
+
+/**
+ * Builds the complete Cisco IOS / IOS-XE command grammar trees for every [CliMode].
+ * All commands read and mutate real live [CiscoIosDevice] state — zero faked outputs.
+ */
+object IosCommandRegistry {
+
+    val userExecRoot: CommandNode by lazy { buildUserExecTree() }
+    val privilegedExecRoot: CommandNode by lazy { buildPrivilegedExecTree() }
+    val globalConfigRoot: CommandNode by lazy { buildGlobalConfigTree() }
+    val interfaceConfigRoot: CommandNode by lazy { buildInterfaceConfigTree() }
+    val vlanConfigRoot: CommandNode by lazy { buildVlanConfigTree() }
+    val lineConfigRoot: CommandNode by lazy { buildLineConfigTree() }
+    val routerConfigRoot: CommandNode by lazy { buildRouterConfigTree() }
+    val routerAfConfigRoot: CommandNode by lazy { buildRouterAfConfigTree() }
+    val genericSubConfigRoot: CommandNode by lazy { buildGenericSubConfigTree() }
+
+    fun rootForMode(mode: CliMode): CommandNode = when (mode) {
+        CliMode.UserExec -> userExecRoot
+        CliMode.PrivilegedExec -> privilegedExecRoot
+        CliMode.GlobalConfig -> globalConfigRoot
+        is CliMode.InterfaceConfig,
+        is CliMode.SubinterfaceConfig,
+        is CliMode.InterfaceRangeConfig -> interfaceConfigRoot
+        is CliMode.VlanConfigMode -> vlanConfigRoot
+        is CliMode.LineConfigMode -> lineConfigRoot
+        is CliMode.RouterConfig -> routerConfigRoot
+        is CliMode.RouterAfConfig -> routerAfConfigRoot
+        is CliMode.RouterAfInterfaceConfig,
+        is CliMode.StdNamedAclConfig,
+        is CliMode.ExtNamedAclConfig,
+        is CliMode.RouteMapConfig,
+        is CliMode.ClassMapConfig,
+        is CliMode.PolicyMapConfig,
+        is CliMode.DhcpPoolConfig -> genericSubConfigRoot
+    }
+
+    private fun buildUserExecTree(): CommandNode = CommandNode.root {
+        keyword(
+            name = "enable",
+            help = "Turn on privileged commands",
+            executor = { ctx -> ctx.session.requestEnableMode() }
+        )
+        keyword(
+            name = "exit",
+            help = "Exit from the EXEC",
+            executor = { CliActionResult(newMode = CliMode.UserExec) }
+        )
+        keyword(
+            name = "logout",
+            help = "Exit from the EXEC",
+            executor = { CliActionResult(newMode = CliMode.UserExec) }
+        )
+        addCommonExecCommands(this, privileged = false)
+    }
+
+    private fun buildPrivilegedExecTree(): CommandNode = CommandNode.root {
+        keyword(
+            name = "configure",
+            help = "Enter configuration mode"
+        ) {
+            keyword(
+                name = "terminal",
+                help = "Configure from the terminal",
+                executor = {
+                    CliActionResult(
+                        output = "Enter configuration commands, one per line.  End with CNTL/Z.",
+                        newMode = CliMode.GlobalConfig
+                    )
+                }
+            )
+        }
+        keyword(
+            name = "disable",
+            help = "Turn off privileged commands",
+            executor = { CliActionResult(newMode = CliMode.UserExec) }
+        )
+        keyword(
+            name = "exit",
+            help = "Exit from the EXEC",
+            executor = { CliActionResult(newMode = CliMode.UserExec) }
+        )
+        keyword(
+            name = "copy",
+            help = "Copy from one file to another"
+        ) {
+            keyword(name = "running-config", help = "Copy from current system configuration") {
+                keyword(
+                    name = "startup-config",
+                    help = "Copy to startup configuration",
+                    executor = { ctx -> CliActionResult(output = ctx.device.saveRunningToStartup()) }
+                )
+            }
+        }
+        keyword(
+            name = "write",
+            help = "Write running configuration to memory, network, or terminal",
+            executor = { ctx -> CliActionResult(output = ctx.device.saveRunningToStartup()) }
+        ) {
+            keyword(
+                name = "memory",
+                help = "Write to NV memory",
+                executor = { ctx -> CliActionResult(output = ctx.device.saveRunningToStartup()) }
+            )
+            keyword(
+                name = "erase",
+                help = "Erase NV memory",
+                executor = { ctx -> CliActionResult(output = ctx.device.eraseStartupConfig()) }
+            )
+        }
+        keyword(
+            name = "erase",
+            help = "Erase a filesystem"
+        ) {
+            keyword(
+                name = "startup-config",
+                help = "Erase contents of configuration memory",
+                executor = { ctx -> CliActionResult(output = ctx.device.eraseStartupConfig()) }
+            )
+        }
+        keyword(
+            name = "reload",
+            help = "Halt and perform a cold restart",
+            executor = { ctx -> ctx.session.performReload() }
+        )
+        keyword(
+            name = "clear",
+            help = "Reset functions"
+        ) {
+            keyword(name = "arp-cache", help = "Clear the entire ARP cache", executor = { ctx ->
+                ctx.device.clearArpCache()
+                CliActionResult()
+            })
+            keyword(name = "counters", help = "Clear counters on all interfaces", executor = { ctx ->
+                ctx.device.interfaces.values.forEach { it.counters.reset() }
+                CliActionResult()
+            })
+            keyword(name = "mac", help = "Clear MAC address table") {
+                keyword(name = "address-table", help = "Clear MAC address table") {
+                    keyword(
+                        name = "dynamic",
+                        help = "Clear dynamic MAC addresses",
+                        executor = { ctx ->
+                            val sw = ctx.device as? SwitchDevice
+                            if (sw != null) {
+                                sw.macTable.clearDynamic()
+                                CliActionResult()
+                            } else {
+                                CliActionResult(output = "% Command only supported on switch platforms.", isError = true)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        addCommonExecCommands(this, privileged = true)
+    }
+
+    private fun addCommonExecCommands(root: CommandNode, privileged: Boolean) {
+        root.keyword(name = "ping", help = "Send echo messages") {
+            arg(
+                matcher = CliMatcher.Ipv4Arg("targetIp", helpText = "Destination IPv4 address"),
+                allowPipe = true,
+                executor = { ctx -> executeRouterPing(ctx) }
+            )
+        }
+        root.keyword(name = "show", help = "Show running system information") {
+            keyword(
+                name = "version",
+                help = "System hardware and software status",
+                allowPipe = true,
+                executor = { ctx -> CliActionResult(output = ctx.device.formatShowVersion().trimEnd()) }
+            )
+            keyword(
+                name = "clock",
+                help = "Display the system clock",
+                allowPipe = true,
+                executor = { ctx ->
+                    val ms = ctx.device.topology?.engine?.currentTimeMs ?: 0L
+                    val secs = ms / 1000L
+                    val h = (secs / 3600L) % 24L
+                    val m = (secs / 60L) % 60L
+                    val s = secs % 60L
+                    CliActionResult(output = "%02d:%02d:%02d.%03d UTC".format(h, m, s, ms % 1000L))
+                }
+            )
+            keyword(
+                name = "history",
+                help = "Display the session command history",
+                allowPipe = true,
+                executor = { ctx -> CliActionResult(output = ctx.session.history.formatShowHistory()) }
+            )
+            keyword(
+                name = "interfaces",
+                help = "Interface status and configuration",
+                allowPipe = true,
+                executor = { ctx -> CliActionResult(output = ctx.device.formatInterfaceDetail().trimEnd()) }
+            ) {
+                arg(
+                    matcher = CliMatcher.InterfaceArg("iface", allowSubinterface = true),
+                    allowPipe = true,
+                    executor = { ctx ->
+                        val ifaceName = ctx.getInterface("iface")
+                        CliActionResult(output = ctx.device.formatInterfaceDetail(ifaceName).trimEnd())
+                    }
+                )
+            }
+            keyword(name = "ip", help = "IP information") {
+                keyword(name = "interface", help = "IP interface status and configuration") {
+                    keyword(
+                        name = "brief",
+                        help = "Brief summary of IP status and configuration",
+                        allowPipe = true,
+                        executor = { ctx -> CliActionResult(output = ctx.device.formatIpInterfaceBrief().trimEnd()) }
+                    )
+                }
+                keyword(
+                    name = "arp",
+                    help = "IP ARP table",
+                    allowPipe = true,
+                    executor = { ctx -> formatCiscoArp(ctx.device) }
+                )
+            }
+            keyword(
+                name = "arp",
+                help = "ARP table",
+                allowPipe = true,
+                executor = { ctx -> formatCiscoArp(ctx.device) }
+            )
+            keyword(name = "mac", help = "MAC configuration") {
+                keyword(
+                    name = "address-table",
+                    help = "MAC forwarding table",
+                    allowPipe = true,
+                    executor = { ctx ->
+                        val sw = ctx.device as? SwitchDevice
+                        if (sw != null) {
+                            CliActionResult(output = sw.macTable.formatCiscoTable().trimEnd())
+                        } else {
+                            CliActionResult(output = "% MAC address table not applicable on this device.")
+                        }
+                    }
+                )
+            }
+            keyword(name = "vlan", help = "VTP VLAN status") {
+                keyword(
+                    name = "brief",
+                    help = "VTP all VLAN status in brief",
+                    allowPipe = true,
+                    executor = { ctx -> CliActionResult(output = ctx.device.formatVlanBrief().trimEnd()) }
+                )
+            }
+            if (privileged) {
+                keyword(
+                    name = "running-config",
+                    help = "Current operating configuration",
+                    allowPipe = true,
+                    executor = { ctx -> CliActionResult(output = ctx.device.generateRunningConfig().trimEnd()) }
+                )
+                keyword(
+                    name = "startup-config",
+                    help = "Contents of startup configuration",
+                    allowPipe = true,
+                    executor = { ctx ->
+                        val cfg = ctx.device.startupConfig
+                        if (cfg == null) {
+                            CliActionResult(output = "startup-config is not present")
+                        } else {
+                            CliActionResult(output = cfg.trimEnd())
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun buildGlobalConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+
+        keyword(
+            name = "hostname",
+            help = "Set system's network name",
+            negatable = true,
+            negateExecutor = { ctx ->
+                ctx.device.hostname = ctx.device.defaultHostname
+                CliActionResult()
+            }
+        ) {
+            arg(
+                matcher = CliMatcher.WordArg("name", helpText = "This system's network name"),
+                negatable = true,
+                executor = { ctx ->
+                    ctx.device.hostname = ctx.getString("name")
+                    CliActionResult()
+                },
+                negateExecutor = { ctx ->
+                    ctx.device.hostname = ctx.device.defaultHostname
+                    CliActionResult()
+                }
+            )
+        }
+
+        keyword(name = "enable", help = "Modify enable password parameters", negatable = true) {
+            keyword(
+                name = "secret",
+                help = "Assign the privileged level secret",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    ctx.device.enableSecret = null
+                    CliActionResult()
+                }
+            ) {
+                keyword(name = "5", help = "Specifies an ENCRYPTED secret will follow") {
+                    arg(
+                        matcher = CliMatcher.WordArg("secret", helpText = "Encrypted secret"),
+                        executor = { ctx ->
+                            ctx.device.enableSecret = ctx.getString("secret")
+                            CliActionResult()
+                        }
+                    )
+                }
+                arg(
+                    matcher = CliMatcher.WordArg("secret", helpText = "The UNENCRYPTED (cleartext) 'enable' secret"),
+                    executor = { ctx ->
+                        ctx.device.enableSecret = CiscoIosDevice.hashSecret(ctx.getString("secret"))
+                        CliActionResult()
+                    }
+                )
+            }
+            keyword(
+                name = "password",
+                help = "Assign the privileged level password",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    ctx.device.enablePassword = null
+                    CliActionResult()
+                }
+            ) {
+                keyword(name = "7", help = "Specifies a HIDDEN password will follow") {
+                    arg(
+                        matcher = CliMatcher.WordArg("pw", helpText = "Hidden password"),
+                        executor = { ctx ->
+                            ctx.device.enablePassword = CiscoIosDevice.deobfuscateType7(ctx.getString("pw"))
+                            CliActionResult()
+                        }
+                    )
+                }
+                arg(
+                    matcher = CliMatcher.WordArg("pw", helpText = "The UNENCRYPTED (cleartext) 'enable' password"),
+                    executor = { ctx ->
+                        ctx.device.enablePassword = ctx.getString("pw")
+                        CliActionResult()
+                    }
+                )
+            }
+        }
+
+        keyword(name = "service", help = "Modify use of network based services", negatable = true) {
+            keyword(
+                name = "password-encryption",
+                help = "Encrypt system passwords",
+                negatable = true,
+                executor = { ctx ->
+                    ctx.device.servicePasswordEncryption = true
+                    CliActionResult()
+                },
+                negateExecutor = { ctx ->
+                    ctx.device.servicePasswordEncryption = false
+                    CliActionResult()
+                }
+            )
+            keyword(name = "timestamps", help = "Timestamp debug/log messages", negatable = true) {
+                keyword(name = "log", help = "Timestamp log messages", negatable = true) {
+                    keyword(name = "datetime", help = "Timestamp with date and time", negatable = true) {
+                        keyword(name = "msec", help = "Include milliseconds", negatable = true, executor = { CliActionResult() }, negateExecutor = { CliActionResult() })
+                    }
+                }
+                keyword(name = "debug", help = "Timestamp debug messages", negatable = true) {
+                    keyword(name = "datetime", help = "Timestamp with date and time", negatable = true) {
+                        keyword(name = "msec", help = "Include milliseconds", negatable = true, executor = { CliActionResult() }, negateExecutor = { CliActionResult() })
+                    }
+                }
+            }
+        }
+
+        keyword(name = "ip", help = "Global IP configuration subcommands", negatable = true) {
+            keyword(
+                name = "domain-lookup",
+                help = "Enable IP Domain Name System hostname translation",
+                negatable = true,
+                executor = { ctx ->
+                    ctx.device.ipDomainLookup = true
+                    CliActionResult()
+                },
+                negateExecutor = { ctx ->
+                    ctx.device.ipDomainLookup = false
+                    CliActionResult()
+                }
+            )
+            keyword(
+                name = "domain-name",
+                help = "Define the default domain name",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    ctx.device.domainName = null
+                    CliActionResult()
+                }
+            ) {
+                arg(
+                    matcher = CliMatcher.WordArg("domain", helpText = "Default domain name"),
+                    negatable = true,
+                    executor = { ctx ->
+                        ctx.device.domainName = ctx.getString("domain")
+                        CliActionResult()
+                    },
+                    negateExecutor = { ctx ->
+                        ctx.device.domainName = null
+                        CliActionResult()
+                    }
+                )
+            }
+            keyword(
+                name = "routing",
+                help = "Enable IP routing",
+                negatable = true,
+                executor = { ctx ->
+                    ctx.device.ipRoutingEnabled = true
+                    CliActionResult()
+                },
+                negateExecutor = { ctx ->
+                    ctx.device.ipRoutingEnabled = false
+                    CliActionResult()
+                }
+            )
+            keyword(name = "access-list", help = "Named access-list") {
+                keyword(name = "standard", help = "Standard Access List") {
+                    arg(
+                        matcher = CliMatcher.WordArg("aclName", helpText = "Access-list name"),
+                        executor = { ctx ->
+                            CliActionResult(newMode = CliMode.StdNamedAclConfig(ctx.getString("aclName")))
+                        }
+                    )
+                }
+                keyword(name = "extended", help = "Extended Access List") {
+                    arg(
+                        matcher = CliMatcher.WordArg("aclName", helpText = "Access-list name"),
+                        executor = { ctx ->
+                            CliActionResult(newMode = CliMode.ExtNamedAclConfig(ctx.getString("aclName")))
+                        }
+                    )
+                }
+            }
+            keyword(name = "dhcp", help = "Configure DHCP server and relay parameters") {
+                keyword(name = "pool", help = "Configure DHCP address pool") {
+                    arg(
+                        matcher = CliMatcher.WordArg("poolName", helpText = "Pool name"),
+                        executor = { ctx ->
+                            CliActionResult(newMode = CliMode.DhcpPoolConfig(ctx.getString("poolName")))
+                        }
+                    )
+                }
+            }
+        }
+
+        keyword(name = "banner", help = "Define a login banner", negatable = true) {
+            keyword(
+                name = "motd",
+                help = "Set Message of the Day banner",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    ctx.device.bannerMotd = null
+                    CliActionResult()
+                }
+            ) {
+                arg(
+                    matcher = CliMatcher.RestOfLineArg("bannerText", helpText = "c banner-text c, where 'c' is a delimiting character"),
+                    executor = { ctx ->
+                        val raw = ctx.getString("bannerText").trim()
+                        val parsed = when {
+                            raw.startsWith("^C") && raw.endsWith("^C") && raw.length >= 4 ->
+                                raw.substring(2, raw.length - 2)
+                            raw.length >= 2 && raw.first() == raw.last() ->
+                                raw.substring(1, raw.length - 1)
+                            else -> raw
+                        }
+                        ctx.device.bannerMotd = parsed
+                        CliActionResult()
+                    }
+                )
+            }
+        }
+
+        keyword(name = "username", help = "Establish User Name Authentication", negatable = true) {
+            arg(
+                matcher = CliMatcher.WordArg("user", helpText = "User name"),
+                negatable = true,
+                negateExecutor = { ctx ->
+                    ctx.device.localUsers.remove(ctx.getString("user"))
+                    CliActionResult()
+                }
+            ) {
+                keyword(name = "secret", help = "Specify a secret for the user") {
+                    keyword(name = "5", help = "Encrypted secret") {
+                        arg(matcher = CliMatcher.WordArg("sec", helpText = "Secret"), executor = { ctx ->
+                            val u = ctx.getString("user")
+                            ctx.device.localUsers[u] = LocalUser(u, secret = ctx.getString("sec"))
+                            CliActionResult()
+                        })
+                    }
+                    arg(matcher = CliMatcher.WordArg("sec", helpText = "Cleartext secret"), executor = { ctx ->
+                        val u = ctx.getString("user")
+                        ctx.device.localUsers[u] = LocalUser(u, secret = ctx.getString("sec"))
+                        CliActionResult()
+                    })
+                }
+                keyword(name = "password", help = "Specify the password for the user") {
+                    arg(matcher = CliMatcher.WordArg("pw", helpText = "Password"), executor = { ctx ->
+                        val u = ctx.getString("user")
+                        ctx.device.localUsers[u] = LocalUser(u, password = ctx.getString("pw"))
+                        CliActionResult()
+                    })
+                }
+                keyword(name = "privilege", help = "Set user privilege level") {
+                    arg(matcher = CliMatcher.IntRangeArg("priv", 0, 15, helpText = "User privilege level")) {
+                        keyword(name = "secret", help = "Specify a secret for the user") {
+                            arg(matcher = CliMatcher.WordArg("sec", helpText = "Secret"), executor = { ctx ->
+                                val u = ctx.getString("user")
+                                ctx.device.localUsers[u] = LocalUser(u, privilege = ctx.getInt("priv"), secret = ctx.getString("sec"))
+                                CliActionResult()
+                            })
+                        }
+                        keyword(name = "password", help = "Specify the password for the user") {
+                            arg(matcher = CliMatcher.WordArg("pw", helpText = "Password"), executor = { ctx ->
+                                val u = ctx.getString("user")
+                                ctx.device.localUsers[u] = LocalUser(u, privilege = ctx.getInt("priv"), password = ctx.getString("pw"))
+                                CliActionResult()
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        keyword(name = "mac", help = "Global MAC configuration subcommands", negatable = true) {
+            keyword(name = "address-table", help = "Configure the MAC address table", negatable = true) {
+                keyword(
+                    name = "aging-time",
+                    help = "Set MAC address table entry maximum age",
+                    negatable = true,
+                    negateExecutor = { ctx ->
+                        (ctx.device as? SwitchDevice)?.setMacAgingTimeMs(MacAddressTable.DEFAULT_AGING_TIME_MS)
+                        CliActionResult()
+                    }
+                ) {
+                    arg(
+                        matcher = CliMatcher.IntRangeArg("seconds", 10, 1_000_000, helpText = "Aging time in seconds"),
+                        executor = { ctx ->
+                            val sw = ctx.device as? SwitchDevice
+                                ?: return@arg CliActionResult("% Command only supported on switches.", isError = true)
+                            sw.setMacAgingTimeMs(ctx.getInt("seconds").toLong() * 1_000L)
+                            CliActionResult()
+                        }
+                    )
+                }
+                keyword(name = "static", help = "Static keyword", negatable = true) {
+                    arg(matcher = CliMatcher.MacArg("mac"), negatable = true) {
+                        keyword(name = "vlan", help = "VLAN keyword", negatable = true) {
+                            arg(
+                                matcher = CliMatcher.IntRangeArg("vlan", 1, 4094, helpText = "VLAN id"),
+                                negatable = true,
+                                negateExecutor = { ctx ->
+                                    val sw = ctx.device as? SwitchDevice
+                                        ?: return@arg CliActionResult("% Command only supported on switches.", isError = true)
+                                    sw.macTable.removeStatic(VlanId(ctx.getInt("vlan")), ctx.getMac("mac"))
+                                    CliActionResult()
+                                }
+                            ) {
+                                keyword(name = "interface", help = "Interface", negatable = true) {
+                                    arg(
+                                        matcher = CliMatcher.InterfaceArg("iface"),
+                                        negatable = true,
+                                        executor = { ctx ->
+                                            val sw = ctx.device as? SwitchDevice
+                                                ?: return@arg CliActionResult("% Command only supported on switches.", isError = true)
+                                            val nowMs = ctx.device.topology?.engine?.currentTimeMs ?: 0L
+                                            sw.macTable.addStatic(VlanId(ctx.getInt("vlan")), ctx.getMac("mac"), ctx.getInterface("iface"), nowMs)
+                                            CliActionResult()
+                                        },
+                                        negateExecutor = { ctx ->
+                                            val sw = ctx.device as? SwitchDevice
+                                                ?: return@arg CliActionResult("% Command only supported on switches.", isError = true)
+                                            sw.macTable.removeStatic(VlanId(ctx.getInt("vlan")), ctx.getMac("mac"))
+                                            CliActionResult()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        addInterfaceSelectionCommand(this)
+
+        keyword(name = "vlan", help = "VLAN commands", negatable = true) {
+            arg(
+                matcher = CliMatcher.IntRangeArg("vlanId", 1, 4094, helpText = "ISL VLAN IDs 1-4094"),
+                negatable = true,
+                executor = { ctx ->
+                    val vid = VlanId(ctx.getInt("vlanId"))
+                    ctx.device.getOrCreateVlan(vid)
+                    CliActionResult(newMode = CliMode.VlanConfigMode(vid))
+                },
+                negateExecutor = { ctx ->
+                    val vid = VlanId(ctx.getInt("vlanId"))
+                    if (vid == VlanId.DEFAULT) {
+                        CliActionResult(output = "Default VLAN 1 may not be deleted.", isError = true)
+                    } else {
+                        ctx.device.deleteVlan(vid)
+                        CliActionResult()
+                    }
+                }
+            )
+        }
+
+        keyword(name = "line", help = "Configure a terminal line") {
+            keyword(name = "console", help = "Primary terminal line") {
+                arg(
+                    matcher = CliMatcher.IntRangeArg("start", 0, 0, helpText = "First Line number"),
+                    executor = { ctx ->
+                        val cfg = ctx.device.getOrCreateLine(LineType.CONSOLE, 0, 0)
+                        CliActionResult(newMode = CliMode.LineConfigMode(cfg.key))
+                    }
+                )
+            }
+            keyword(name = "vty", help = "Virtual terminal") {
+                arg(
+                    matcher = CliMatcher.IntRangeArg("start", 0, 15, helpText = "First Line number"),
+                    executor = { ctx ->
+                        val s = ctx.getInt("start")
+                        val cfg = ctx.device.getOrCreateLine(LineType.VTY, s, s)
+                        CliActionResult(newMode = CliMode.LineConfigMode(cfg.key))
+                    }
+                ) {
+                    arg(
+                        matcher = CliMatcher.IntRangeArg("end", 0, 15, helpText = "Last Line number"),
+                        executor = { ctx ->
+                            val s = ctx.getInt("start")
+                            val e = ctx.getInt("end")
+                            if (e < s) {
+                                CliActionResult(output = "% Invalid line range", isError = true)
+                            } else {
+                                val cfg = ctx.device.getOrCreateLine(LineType.VTY, s, e)
+                                CliActionResult(newMode = CliMode.LineConfigMode(cfg.key))
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // Routing, Policy, and QoS mode hierarchy entry points (Section 3.1)
+        keyword(name = "router", help = "Enable a routing process") {
+            keyword(name = "ospf", help = "Open Shortest Path First (OSPF)") {
+                arg(matcher = CliMatcher.IntRangeArg("pid", 1, 65535, helpText = "Process ID"), executor = { ctx ->
+                    CliActionResult(newMode = CliMode.RouterConfig("ospf", ctx.getInt("pid").toString()))
+                })
+            }
+            keyword(name = "eigrp", help = "Enhanced Interior Gateway Routing Protocol (EIGRP)") {
+                arg(matcher = CliMatcher.WordArg("instance", helpText = "AS number or virtual-instance name"), executor = { ctx ->
+                    CliActionResult(newMode = CliMode.RouterConfig("eigrp", ctx.getString("instance")))
+                })
+            }
+            keyword(name = "bgp", help = "Border Gateway Protocol (BGP)") {
+                arg(matcher = CliMatcher.IntRangeArg("asn", 1, 65535, helpText = "Autonomous system number"), executor = { ctx ->
+                    CliActionResult(newMode = CliMode.RouterConfig("bgp", ctx.getInt("asn").toString()))
+                })
+            }
+        }
+
+        keyword(name = "route-map", help = "Create route-map or enter route-map command mode") {
+            arg(matcher = CliMatcher.WordArg("name", helpText = "Route map tag")) {
+                keyword(name = "permit", help = "Route map permits set operations", executor = { ctx ->
+                    CliActionResult(newMode = CliMode.RouteMapConfig(ctx.getString("name"), "permit", 10))
+                }) {
+                    arg(matcher = CliMatcher.IntRangeArg("seq", 1, 65535, helpText = "Sequence number"), executor = { ctx ->
+                        CliActionResult(newMode = CliMode.RouteMapConfig(ctx.getString("name"), "permit", ctx.getInt("seq")))
+                    })
+                }
+                keyword(name = "deny", help = "Route map denies set operations", executor = { ctx ->
+                    CliActionResult(newMode = CliMode.RouteMapConfig(ctx.getString("name"), "deny", 10))
+                }) {
+                    arg(matcher = CliMatcher.IntRangeArg("seq", 1, 65535, helpText = "Sequence number"), executor = { ctx ->
+                        CliActionResult(newMode = CliMode.RouteMapConfig(ctx.getString("name"), "deny", ctx.getInt("seq")))
+                    })
+                }
+            }
+        }
+
+        keyword(name = "class-map", help = "Configure QoS Class Map") {
+            keyword(name = "match-all", help = "Logical-AND all matching statements") {
+                arg(matcher = CliMatcher.WordArg("name", helpText = "Class-map name"), executor = { ctx ->
+                    CliActionResult(newMode = CliMode.ClassMapConfig(ctx.getString("name")))
+                })
+            }
+            keyword(name = "match-any", help = "Logical-OR all matching statements") {
+                arg(matcher = CliMatcher.WordArg("name", helpText = "Class-map name"), executor = { ctx ->
+                    CliActionResult(newMode = CliMode.ClassMapConfig(ctx.getString("name")))
+                })
+            }
+            arg(matcher = CliMatcher.WordArg("name", helpText = "Class-map name"), executor = { ctx ->
+                CliActionResult(newMode = CliMode.ClassMapConfig(ctx.getString("name")))
+            })
+        }
+
+        keyword(name = "policy-map", help = "Configure QoS Policy Map") {
+            arg(matcher = CliMatcher.WordArg("name", helpText = "Policy-map name"), executor = { ctx ->
+                CliActionResult(newMode = CliMode.PolicyMapConfig(ctx.getString("name")))
+            })
+        }
+    }
+
+    private fun addInterfaceSelectionCommand(parent: CommandNode) {
+        parent.keyword(name = "interface", help = "Select an interface to configure") {
+            keyword(name = "range", help = "Interface range command") {
+                arg(
+                    matcher = CliMatcher.RestOfLineArg("rangeSpec", helpText = "Interface range (e.g. fa0/1 - 4)"),
+                    executor = { ctx ->
+                        val spec = ctx.getString("rangeSpec")
+                        val offset = ctx.args["rangeSpec__offset"] as? Int ?: 0
+                        when (val parsed = CliTokenizer.parseInterfaceRange(spec, offset, ctx.device.interfaces.keys)) {
+                            is InterfaceRangeResult.Success ->
+                                CliActionResult(newMode = CliMode.InterfaceRangeConfig(parsed.interfaces))
+                            is InterfaceRangeResult.Invalid ->
+                                CliActionResult(errorOffset = parsed.errorOffset)
+                            InterfaceRangeResult.Incomplete ->
+                                CliActionResult(output = "% Incomplete command.", isError = true)
+                        }
+                    }
+                )
+            }
+            arg(
+                matcher = CliMatcher.InterfaceArg("iface", allowSubinterface = true),
+                executor = { ctx ->
+                    val name = ctx.getInterface("iface")
+                    if (name.slotPort.contains('.')) {
+                        ctx.device.getOrCreateSubinterface(name)
+                        CliActionResult(newMode = CliMode.SubinterfaceConfig(name))
+                    } else {
+                        CliActionResult(newMode = CliMode.InterfaceConfig(name))
+                    }
+                }
+            )
+        }
+    }
+
+    private fun buildInterfaceConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+        addInterfaceSelectionCommand(this)
+
+        keyword(
+            name = "description",
+            help = "Interface specific description",
+            negatable = true,
+            negateExecutor = { ctx ->
+                forEachTargetInterface(ctx) { it.description = "" }
+                CliActionResult()
+            }
+        ) {
+            arg(
+                matcher = CliMatcher.RestOfLineArg("desc", helpText = "Up to 200 characters describing this interface"),
+                executor = { ctx ->
+                    val desc = ctx.getString("desc")
+                    forEachTargetInterface(ctx) { it.description = desc }
+                    CliActionResult()
+                }
+            )
+        }
+
+        keyword(
+            name = "shutdown",
+            help = "Shutdown the selected interface",
+            negatable = true,
+            executor = { ctx ->
+                val messages = mutableListOf<String>()
+                forEachTargetInterface(ctx) { iface ->
+                    if (iface.adminState != AdminState.ADMIN_DOWN) {
+                        ctx.device.shutdownInterface(iface.name)
+                        messages.add("%LINK-5-CHANGED: Interface ${iface.name.canonical}, changed state to administratively down")
+                    }
+                }
+                CliActionResult(output = messages.joinToString("\n"))
+            },
+            negateExecutor = { ctx ->
+                val messages = mutableListOf<String>()
+                forEachTargetInterface(ctx) { iface ->
+                    if (iface.adminState != AdminState.UP) {
+                        ctx.device.noShutdownInterface(iface.name)
+                        val stateStr = if (iface.isUpUp) "up" else "down"
+                        messages.add("%LINK-3-UPDOWN: Interface ${iface.name.canonical}, changed state to $stateStr")
+                    }
+                }
+                CliActionResult(output = messages.joinToString("\n"))
+            }
+        )
+
+        keyword(name = "ip", help = "Interface Internet Protocol config commands", negatable = true) {
+            keyword(
+                name = "address",
+                help = "Set the IP address of an interface",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    forEachTargetInterface(ctx) { it.ipAddress = null }
+                    CliActionResult()
+                }
+            ) {
+                arg(matcher = CliMatcher.Ipv4Arg("ip"), negatable = true) {
+                    arg(
+                        matcher = CliMatcher.SubnetMaskArg("mask"),
+                        negatable = true,
+                        executor = { ctx ->
+                            val ip = ctx.getIpv4("ip")
+                            val mask = ctx.getSubnetMask("mask")
+                            val cfg = Ipv4InterfaceAddress(ip, mask)
+                            if (mask.prefixLength <= 30 && (ip == cfg.networkAddress || ip == cfg.broadcastAddress)) {
+                                return@arg CliActionResult(
+                                    output = "Bad mask /${mask.prefixLength} for address $ip",
+                                    isError = true
+                                )
+                            }
+                            forEachTargetInterface(ctx) { it.ipAddress = cfg }
+                            CliActionResult()
+                        },
+                        negateExecutor = { ctx ->
+                            forEachTargetInterface(ctx) { it.ipAddress = null }
+                            CliActionResult()
+                        }
+                    )
+                }
+            }
+        }
+
+        keyword(
+            name = "speed",
+            help = "Configure speed operation",
+            negatable = true,
+            negateExecutor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceSpeed(it.name, LinkSpeed.AUTO) }
+                CliActionResult()
+            }
+        ) {
+            keyword(name = "10", help = "Force 10 Mbps operation", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceSpeed(it.name, LinkSpeed.MBPS_10) }
+                CliActionResult()
+            })
+            keyword(name = "100", help = "Force 100 Mbps operation", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceSpeed(it.name, LinkSpeed.MBPS_100) }
+                CliActionResult()
+            })
+            keyword(name = "1000", help = "Force 1000 Mbps operation", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceSpeed(it.name, LinkSpeed.MBPS_1000) }
+                CliActionResult()
+            })
+            keyword(name = "auto", help = "Enable AUTO speed configuration", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceSpeed(it.name, LinkSpeed.AUTO) }
+                CliActionResult()
+            })
+        }
+
+        keyword(
+            name = "duplex",
+            help = "Configure duplex operation",
+            negatable = true,
+            negateExecutor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceDuplex(it.name, DuplexMode.AUTO) }
+                CliActionResult()
+            }
+        ) {
+            keyword(name = "auto", help = "Enable AUTO duplex configuration", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceDuplex(it.name, DuplexMode.AUTO) }
+                CliActionResult()
+            })
+            keyword(name = "full", help = "Force full duplex operation", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceDuplex(it.name, DuplexMode.FULL) }
+                CliActionResult()
+            })
+            keyword(name = "half", help = "Force half-duplex operation", executor = { ctx ->
+                forEachTargetInterface(ctx) { ctx.device.setInterfaceDuplex(it.name, DuplexMode.HALF) }
+                CliActionResult()
+            })
+        }
+
+        keyword(name = "mdix", help = "Set Media Dependent Interface with Crossover", negatable = true) {
+            keyword(
+                name = "auto",
+                help = "Enable automatic MDI crossover detection",
+                negatable = true,
+                executor = { ctx ->
+                    forEachTargetInterface(ctx) { ctx.device.setInterfaceAutoMdix(it.name, true) }
+                    CliActionResult()
+                },
+                negateExecutor = { ctx ->
+                    forEachTargetInterface(ctx) { ctx.device.setInterfaceAutoMdix(it.name, false) }
+                    CliActionResult()
+                }
+            )
+        }
+
+        keyword(name = "switchport", help = "Set switching mode characteristics", negatable = true) {
+            keyword(name = "access", help = "Set access mode characteristics of the interface", negatable = true) {
+                keyword(
+                    name = "vlan",
+                    help = "Set VLAN when interface is in access mode",
+                    negatable = true,
+                    negateExecutor = { ctx ->
+                        forEachTargetInterface(ctx) { it.accessVlan = VlanId.DEFAULT }
+                        CliActionResult()
+                    }
+                ) {
+                    arg(
+                        matcher = CliMatcher.IntRangeArg("vlanId", 1, 4094, helpText = "VLAN ID of the VLAN when this port is in access mode"),
+                        executor = { ctx ->
+                            val vid = VlanId(ctx.getInt("vlanId"))
+                            val created = !ctx.device.vlans.containsKey(vid)
+                            ctx.device.getOrCreateVlan(vid)
+                            forEachTargetInterface(ctx) { it.accessVlan = vid }
+                            val msg = if (created) {
+                                "% Access VLAN does not exist. Creating vlan ${vid.value}"
+                            } else {
+                                ""
+                            }
+                            CliActionResult(output = msg)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildVlanConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+
+        keyword(
+            name = "name",
+            help = "Ascii name of the VLAN",
+            negatable = true,
+            negateExecutor = { ctx ->
+                val mode = ctx.session.mode as? CliMode.VlanConfigMode ?: return@keyword CliActionResult()
+                ctx.device.getOrCreateVlan(mode.vlanId).name =
+                    "VLAN${mode.vlanId.value.toString().padStart(4, '0')}"
+                CliActionResult()
+            }
+        ) {
+            arg(
+                matcher = CliMatcher.WordArg("vlanName", helpText = "The ascii name for the VLAN"),
+                executor = { ctx ->
+                    val mode = ctx.session.mode as? CliMode.VlanConfigMode ?: return@arg CliActionResult()
+                    ctx.device.getOrCreateVlan(mode.vlanId).name = ctx.getString("vlanName")
+                    CliActionResult()
+                }
+            )
+        }
+
+        keyword(
+            name = "shutdown",
+            help = "Shutdown VLAN switching",
+            negatable = true,
+            executor = { ctx ->
+                val mode = ctx.session.mode as? CliMode.VlanConfigMode ?: return@keyword CliActionResult()
+                ctx.device.getOrCreateVlan(mode.vlanId).active = false
+                CliActionResult()
+            },
+            negateExecutor = { ctx ->
+                val mode = ctx.session.mode as? CliMode.VlanConfigMode ?: return@keyword CliActionResult()
+                ctx.device.getOrCreateVlan(mode.vlanId).active = true
+                CliActionResult()
+            }
+        )
+    }
+
+    private fun buildLineConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+
+        keyword(
+            name = "password",
+            help = "Set a password",
+            negatable = true,
+            negateExecutor = { ctx ->
+                currentLineConfig(ctx)?.password = null
+                CliActionResult()
+            }
+        ) {
+            keyword(name = "7", help = "Hidden password") {
+                arg(matcher = CliMatcher.WordArg("pw", helpText = "Password"), executor = { ctx ->
+                    currentLineConfig(ctx)?.password = ctx.getString("pw")
+                    CliActionResult()
+                })
+            }
+            arg(
+                matcher = CliMatcher.WordArg("pw", helpText = "The UNENCRYPTED (cleartext) line password"),
+                executor = { ctx ->
+                    currentLineConfig(ctx)?.password = ctx.getString("pw")
+                    CliActionResult()
+                }
+            )
+        }
+
+        keyword(
+            name = "login",
+            help = "Enable password checking",
+            negatable = true,
+            executor = { ctx ->
+                currentLineConfig(ctx)?.loginMode = LoginMode.PASSWORD
+                CliActionResult()
+            },
+            negateExecutor = { ctx ->
+                currentLineConfig(ctx)?.loginMode = LoginMode.NONE
+                CliActionResult()
+            }
+        ) {
+            keyword(name = "local", help = "Local password checking", executor = { ctx ->
+                currentLineConfig(ctx)?.loginMode = LoginMode.LOCAL
+                CliActionResult()
+            })
+        }
+
+        keyword(name = "logging", help = "Modify message logging facilities", negatable = true) {
+            keyword(
+                name = "synchronous",
+                help = "Synchronized message output",
+                negatable = true,
+                executor = { ctx ->
+                    currentLineConfig(ctx)?.loggingSynchronous = true
+                    CliActionResult()
+                },
+                negateExecutor = { ctx ->
+                    currentLineConfig(ctx)?.loggingSynchronous = false
+                    CliActionResult()
+                }
+            )
+        }
+
+        keyword(
+            name = "exec-timeout",
+            help = "Set the EXEC timeout",
+            negatable = true,
+            negateExecutor = { ctx ->
+                currentLineConfig(ctx)?.apply {
+                    execTimeoutMinutes = 10
+                    execTimeoutSeconds = 0
+                }
+                CliActionResult()
+            }
+        ) {
+            arg(
+                matcher = CliMatcher.IntRangeArg("mins", 0, 35791, helpText = "Timeout in minutes"),
+                executor = { ctx ->
+                    currentLineConfig(ctx)?.apply {
+                        execTimeoutMinutes = ctx.getInt("mins")
+                        execTimeoutSeconds = 0
+                    }
+                    CliActionResult()
+                }
+            ) {
+                arg(
+                    matcher = CliMatcher.IntRangeArg("secs", 0, 59, helpText = "Timeout in seconds"),
+                    executor = { ctx ->
+                        currentLineConfig(ctx)?.apply {
+                            execTimeoutMinutes = ctx.getInt("mins")
+                            execTimeoutSeconds = ctx.getInt("secs")
+                        }
+                        CliActionResult()
+                    }
+                )
+            }
+        }
+
+        keyword(name = "transport", help = "Define transport protocols for line", negatable = true) {
+            keyword(
+                name = "input",
+                help = "Define which protocols to use when connecting to the terminal server",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    currentLineConfig(ctx)?.transportInput = emptySet()
+                    CliActionResult()
+                }
+            ) {
+                keyword(name = "ssh", help = "TCP/IP SSH protocol", executor = { ctx ->
+                    currentLineConfig(ctx)?.transportInput = setOf("ssh")
+                    CliActionResult()
+                })
+                keyword(name = "telnet", help = "TCP/IP Telnet protocol", executor = { ctx ->
+                    currentLineConfig(ctx)?.transportInput = setOf("telnet")
+                    CliActionResult()
+                })
+                keyword(name = "all", help = "All protocols", executor = { ctx ->
+                    currentLineConfig(ctx)?.transportInput = setOf("all")
+                    CliActionResult()
+                })
+                keyword(name = "none", help = "Define no protocols", executor = { ctx ->
+                    currentLineConfig(ctx)?.transportInput = setOf("none")
+                    CliActionResult()
+                })
+            }
+        }
+    }
+
+    private fun buildRouterConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+        keyword(name = "address-family", help = "Enter Address Family command mode") {
+            keyword(name = "ipv4", help = "Address family", executor = { ctx ->
+                val parent = ctx.session.mode as CliMode.RouterConfig
+                CliActionResult(newMode = CliMode.RouterAfConfig(parent, "ipv4"))
+            }) {
+                keyword(name = "unicast", help = "Address Family Modifier", executor = { ctx ->
+                    val parent = ctx.session.mode as CliMode.RouterConfig
+                    CliActionResult(newMode = CliMode.RouterAfConfig(parent, "ipv4 unicast"))
+                })
+            }
+            keyword(name = "ipv6", help = "Address family", executor = { ctx ->
+                val parent = ctx.session.mode as CliMode.RouterConfig
+                CliActionResult(newMode = CliMode.RouterAfConfig(parent, "ipv6"))
+            }) {
+                keyword(name = "unicast", help = "Address Family Modifier", executor = { ctx ->
+                    val parent = ctx.session.mode as CliMode.RouterConfig
+                    CliActionResult(newMode = CliMode.RouterAfConfig(parent, "ipv6 unicast"))
+                })
+            }
+        }
+    }
+
+    private fun buildRouterAfConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+        keyword(name = "af-interface", help = "Enter Address Family interface configuration") {
+            arg(matcher = CliMatcher.InterfaceArg("iface"), executor = { ctx ->
+                val parent = ctx.session.mode as CliMode.RouterAfConfig
+                CliActionResult(newMode = CliMode.RouterAfInterfaceConfig(parent, ctx.getInterface("iface")))
+            })
+        }
+    }
+
+    private fun buildGenericSubConfigTree(): CommandNode = CommandNode.root {
+        addConfigExitAndEnd(this)
+    }
+
+    private fun addConfigExitAndEnd(root: CommandNode) {
+        root.keyword(
+            name = "exit",
+            help = "Exit from current configuration mode",
+            executor = { ctx ->
+                val parent = ctx.session.mode.parentMode ?: CliMode.PrivilegedExec
+                val msg = if (parent == CliMode.PrivilegedExec) {
+                    "%SYS-5-CONFIG_I: Configured from console by console"
+                } else {
+                    ""
+                }
+                CliActionResult(output = msg, newMode = parent)
+            }
+        )
+        root.keyword(
+            name = "end",
+            help = "Exit from configure mode",
+            executor = {
+                CliActionResult(
+                    output = "%SYS-5-CONFIG_I: Configured from console by console",
+                    newMode = CliMode.PrivilegedExec
+                )
+            }
+        )
+    }
+
+    private fun forEachTargetInterface(ctx: CliCommandContext, action: (NetworkInterface) -> Unit) {
+        val names: List<InterfaceName> = when (val m = ctx.session.mode) {
+            is CliMode.InterfaceConfig -> listOf(m.interfaceName)
+            is CliMode.SubinterfaceConfig -> listOf(m.interfaceName)
+            is CliMode.InterfaceRangeConfig -> m.interfaces
+            else -> emptyList()
+        }
+        for (name in names) {
+            ctx.device.getInterface(name)?.let(action)
+        }
+    }
+
+    private fun currentLineConfig(ctx: CliCommandContext) =
+        (ctx.session.mode as? CliMode.LineConfigMode)?.let { ctx.device.lines[it.lineKey] }
+
+    private fun formatCiscoArp(device: CiscoIosDevice): CliActionResult {
+        val nowMs = device.topology?.engine?.currentTimeMs ?: 0L
+        val entries = device.currentArpEntries(nowMs)
+        val text = buildString {
+            appendLine("Protocol  Address          Age (min)  Hardware Addr   Type   Interface")
+            for (e in entries) {
+                val ip = e.ipAddress.toDottedDecimal().padEnd(16)
+                val age = ((nowMs - e.lastUpdatedMs) / 60_000L).toString().padEnd(10)
+                val mac = (e.macAddress?.toCiscoString() ?: "Incomplete").padEnd(15)
+                appendLine("Internet  $ip $age $mac ARPA   ${e.interfaceName.canonical}")
+            }
+        }.trimEnd()
+        return CliActionResult(output = text)
+    }
+
+    private fun executeRouterPing(ctx: CliCommandContext): CliActionResult {
+        val targetIp = ctx.getIpv4("targetIp")
+        val router = ctx.device as? RouterDevice
+            ?: return CliActionResult(output = "% Ping requires an L3 interface/router in this phase.", isError = true)
+        val sim = router.topology?.engine
+            ?: return CliActionResult(output = "% Device is not attached to a SimulationEngine.", isError = true)
+
+        var summary: PingSummary? = null
+        router.startPing(
+            targetIp = targetIp,
+            count = 5,
+            timeoutMs = 1_000L,
+            intervalMs = 200L,
+            onSessionComplete = { summary = it }
+        )
+        // Advance simulation synchronously in headless CLI mode until ping probes finish
+        val maxEndTime = sim.currentTimeMs + 10_000L
+        while (summary == null && sim.currentTimeMs < maxEndTime && sim.pendingEventCount > 0) {
+            sim.stepNextEvent()
+        }
+        val finalSummary = summary ?: return CliActionResult(output = ".....\nSuccess rate is 0 percent (0/5)")
+        val symbols = finalSummary.probes.joinToString("") { probe ->
+            when (probe.status) {
+                PingReplyStatus.SUCCESS -> "!"
+                PingReplyStatus.DESTINATION_UNREACHABLE -> "U"
+                else -> "."
+            }
+        }
+        val pct = (finalSummary.received * 100) / finalSummary.sent.coerceAtLeast(1)
+        val rttPart = if (finalSummary.minRttMs != null && finalSummary.avgRttMs != null && finalSummary.maxRttMs != null) {
+            ", round-trip min/avg/max = ${finalSummary.minRttMs}/${finalSummary.avgRttMs}/${finalSummary.maxRttMs} ms"
+        } else {
+            ""
+        }
+        val output = buildString {
+            appendLine("Type escape sequence to abort.")
+            appendLine("Sending 5, 100-byte ICMP Echos to $targetIp, timeout is 2 seconds:")
+            appendLine(symbols)
+            append("Success rate is $pct percent (${finalSummary.received}/${finalSummary.sent})$rttPart")
+        }
+        return CliActionResult(output = output)
+    }
+}

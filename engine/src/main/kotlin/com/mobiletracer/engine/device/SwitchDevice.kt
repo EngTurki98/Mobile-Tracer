@@ -36,10 +36,13 @@ class SwitchDevice(
     agingTimeMs: Long = MacAddressTable.DEFAULT_AGING_TIME_MS,
     canvasX: Float = 0f,
     canvasY: Float = 0f
-) : NetworkDevice(
+) : CiscoIosDevice(
     id = id,
     hostname = hostname,
     deviceType = DeviceType.SWITCH_L2,
+    defaultHostname = "Switch",
+    defaultInterfaceAdminState = AdminState.UP,
+    iosVersion = "15.0(2)SE4",
     canvasX = canvasX,
     canvasY = canvasY
 ) {
@@ -271,5 +274,26 @@ class SwitchDevice(
         agingTimerHandle?.cancel()
         agingTimerHandle = null
         macTable.clearDynamic()
+    }
+
+    override fun appendDeviceSpecificGlobalConfig(builder: StringBuilder) {
+        if (macTable.agingTimeMs != MacAddressTable.DEFAULT_AGING_TIME_MS) {
+            builder.appendLine("mac address-table aging-time ${macTable.agingTimeMs / 1000L}")
+        }
+        val staticMacs = macTable.allEntries()
+            .filter { it.type == com.mobiletracer.engine.l2.MacEntryType.STATIC }
+        for (entry in staticMacs) {
+            builder.appendLine(
+                "mac address-table static ${entry.macAddress.toCiscoString()} vlan ${entry.vlanId.value} interface ${entry.port.canonical}"
+            )
+        }
+    }
+
+    override fun resetRunningStateToDefaults() {
+        agingTimerHandle?.cancel()
+        agingTimerHandle = null
+        macTable.clearAll()
+        macTable.agingTimeMs = MacAddressTable.DEFAULT_AGING_TIME_MS
+        super.resetRunningStateToDefaults()
     }
 }

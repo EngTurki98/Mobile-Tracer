@@ -142,6 +142,10 @@ class MacAddressTable(
         entries.entries.removeIf { it.value.type == MacEntryType.DYNAMIC }
     }
 
+    fun clearAll() {
+        entries.clear()
+    }
+
     fun clearDynamicForInterface(port: InterfaceName) {
         entries.entries.removeIf { it.value.type == MacEntryType.DYNAMIC && it.value.port == port }
     }
