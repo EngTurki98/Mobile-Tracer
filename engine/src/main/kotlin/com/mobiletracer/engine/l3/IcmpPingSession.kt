@@ -76,6 +76,7 @@ class PingSession(
     val payloadBytes: Int = 32,
     val timeoutMs: Long = 2_000L,
     val intervalMs: Long = 1_000L,
+    val ttl: Int = 128,
     private val onProbeComplete: (PingProbeResult) -> Unit = {},
     private val onSessionComplete: (PingSummary) -> Unit = {}
 ) {
@@ -86,6 +87,7 @@ class PingSession(
     )
 
     internal val inFlight = LinkedHashMap<Int, InFlightProbe>()
+    internal val scheduledSendHandles = mutableListOf<EventHandle>()
     private val results = mutableListOf<PingProbeResult>()
     var sentCount: Int = 0
         internal set
@@ -96,6 +98,19 @@ class PingSession(
     val probes: List<PingProbeResult>
         get() = results.sortedBy { it.sequence }
 
+    fun cancel(): PingSummary {
+        if (!isFinished) {
+            isFinished = true
+            scheduledSendHandles.forEach { it.cancel() }
+            inFlight.values.forEach { it.timeoutHandle?.cancel() }
+            inFlight.clear()
+            val summary = buildSummary()
+            onSessionComplete(summary)
+            return summary
+        }
+        return buildSummary()
+    }
+
     internal fun recordProbeResult(result: PingProbeResult) {
         if (isFinished) return
         inFlight.remove(result.sequence)?.timeoutHandle?.cancel()
@@ -104,6 +119,7 @@ class PingSession(
         onProbeComplete(result)
         if (results.size >= totalCount) {
             isFinished = true
+            scheduledSendHandles.forEach { it.cancel() }
             onSessionComplete(buildSummary())
         }
     }
@@ -126,5 +142,24 @@ class PingSession(
             avgRttMs = if (rtts.isEmpty()) null else rtts.sum() / rtts.size,
             probes = sorted
         )
+    }
+}
+
+@Serializable
+data class TracertHop(
+    val hopNumber: Int,
+    val responderIp: Ipv4Address?,
+    val rttMs: Long?,
+    val reachedDestination: Boolean,
+    val timedOut: Boolean
+) {
+    fun formatLine(): String {
+        val hopCol = hopNumber.toString().padStart(3)
+        return if (timedOut || responderIp == null) {
+            "$hopCol     *        *        *     Request timed out."
+        } else {
+            val rttStr = if ((rttMs ?: 0L) < 1L) "<1 ms" else "${rttMs} ms"
+            "$hopCol   ${rttStr.padStart(6)}   ${rttStr.padStart(6)}   ${rttStr.padStart(6)}  $responderIp"
+        }
     }
 }

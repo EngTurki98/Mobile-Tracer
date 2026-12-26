@@ -1,0 +1,259 @@
+package com.mobiletracer.engine.persistence
+
+import com.mobiletracer.engine.device.CiscoIosDevice
+import com.mobiletracer.engine.device.PcDevice
+import com.mobiletracer.engine.device.RouterDevice
+import com.mobiletracer.engine.device.SwitchDevice
+import com.mobiletracer.engine.model.DeviceId
+import com.mobiletracer.engine.model.DeviceType
+import com.mobiletracer.engine.model.InterfaceName
+import com.mobiletracer.engine.model.Ipv4Address
+import com.mobiletracer.engine.model.Ipv4InterfaceAddress
+import com.mobiletracer.engine.model.LinkId
+import com.mobiletracer.engine.model.MacAddressGenerator
+import com.mobiletracer.engine.model.SubnetMask
+import com.mobiletracer.engine.physical.CableType
+import com.mobiletracer.engine.sim.SimMode
+import com.mobiletracer.engine.sim.SimulationEngine
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+/**
+ * Serializable Mobile Tracer (`.mtr`) lab document schema.
+ */
+@Serializable
+data class MtrLabDocument(
+    val formatVersion: Int = CURRENT_FORMAT_VERSION,
+    val labName: String,
+    val description: String = "",
+    val savedAtEpochMs: Long = 0L,
+    val devices: List<MtrDeviceSnapshot>,
+    val links: List<MtrLinkSnapshot>
+) {
+    companion object {
+        const val CURRENT_FORMAT_VERSION = 1
+    }
+}
+
+@Serializable
+data class MtrDeviceSnapshot(
+    val id: String,
+    val hostname: String,
+    val deviceType: DeviceType,
+    val canvasX: Float,
+    val canvasY: Float,
+    val poweredOn: Boolean = true,
+    val pcIpv4Address: String? = null,
+    val pcSubnetMask: String? = null,
+    val pcDefaultGateway: String? = null,
+    val runningConfig: String? = null,
+    val startupConfig: String? = null
+)
+
+@Serializable
+data class MtrLinkSnapshot(
+    val id: String,
+    val deviceA: String,
+    val interfaceA: String,
+    val deviceB: String,
+    val interfaceB: String,
+    val cableType: CableType,
+    val propagationDelayMs: Long = 1L
+)
+
+/**
+ * Pure-Kotlin serializer/deserializer for `.mtr` (Mobile Tracer) lab files.
+ * Supports both compact GZIP-compressed `.mtr` binary archives and plain JSON.
+ *
+ * When loading a lab, Cisco IOS device configurations are replayed genuinely through
+ * [com.mobiletracer.engine.cli.IosCliSession.replayConfigScript] so every interface, VLAN,
+ * password, hostname, and L1 link state is reconstructed authentically.
+ */
+object MtrLabSerializer {
+
+    private val json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun captureFromEngine(
+        engine: SimulationEngine,
+        labName: String,
+        description: String = "",
+        savedAtEpochMs: Long = System.currentTimeMillis()
+    ): MtrLabDocument {
+        val deviceSnapshots = engine.topology.devices.values.map { device ->
+            when (device) {
+                is PcDevice -> MtrDeviceSnapshot(
+                    id = device.id.value,
+                    hostname = device.hostname,
+                    deviceType = device.deviceType,
+                    canvasX = device.canvasX,
+                    canvasY = device.canvasY,
+                    poweredOn = device.poweredOn,
+                    pcIpv4Address = device.ipv4Address?.address?.toDottedDecimal(),
+                    pcSubnetMask = device.ipv4Address?.mask?.toDottedDecimal(),
+                    pcDefaultGateway = device.defaultGateway?.toDottedDecimal()
+                )
+                is CiscoIosDevice -> MtrDeviceSnapshot(
+                    id = device.id.value,
+                    hostname = device.hostname,
+                    deviceType = device.deviceType,
+                    canvasX = device.canvasX,
+                    canvasY = device.canvasY,
+                    poweredOn = device.poweredOn,
+                    runningConfig = device.generateRunningConfig(),
+                    startupConfig = device.startupConfig
+                )
+                else -> MtrDeviceSnapshot(
+                    id = device.id.value,
+                    hostname = device.hostname,
+                    deviceType = device.deviceType,
+                    canvasX = device.canvasX,
+                    canvasY = device.canvasY,
+                    poweredOn = device.poweredOn
+                )
+            }
+        }
+
+        val linkSnapshots = engine.topology.links.values.map { link ->
+            MtrLinkSnapshot(
+                id = link.id.value,
+                deviceA = link.endpointADeviceId.value,
+                interfaceA = link.endpointAInterface.canonical,
+                deviceB = link.endpointBDeviceId.value,
+                interfaceB = link.endpointBInterface.canonical,
+                cableType = link.cableType,
+                propagationDelayMs = link.propagationDelayMs
+            )
+        }
+
+        return MtrLabDocument(
+            labName = labName,
+            description = description,
+            savedAtEpochMs = savedAtEpochMs,
+            devices = deviceSnapshots,
+            links = linkSnapshots
+        )
+    }
+
+    fun encodeToJson(document: MtrLabDocument): String = json.encodeToString(document)
+
+    fun decodeFromJson(jsonText: String): MtrLabDocument = json.decodeFromString(jsonText)
+
+    /**
+     * Compresses [document] into standard GZIP `.mtr` bytes.
+     */
+    fun encodeToMtrBytes(document: MtrLabDocument): ByteArray {
+        val rawBytes = encodeToJson(document).toByteArray(Charsets.UTF_8)
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { gzip -> gzip.write(rawBytes) }
+        return out.toByteArray()
+    }
+
+    /**
+     * Decodes `.mtr` bytes (auto-detects GZIP magic header `0x1F 0x8B` or raw UTF-8 JSON).
+     */
+    fun decodeFromMtrBytes(bytes: ByteArray): MtrLabDocument {
+        val isGzip = bytes.size >= 2 &&
+            (bytes[0].toInt() and 0xFF) == 0x1F &&
+            (bytes[1].toInt() and 0xFF) == 0x8B
+        val jsonText = if (isGzip) {
+            GZIPInputStream(ByteArrayInputStream(bytes)).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } else {
+            String(bytes, Charsets.UTF_8)
+        }
+        return decodeFromJson(jsonText)
+    }
+
+    /**
+     * Reconstructs a live [SimulationEngine] and [com.mobiletracer.engine.topology.NetworkTopology]
+     * from a saved [MtrLabDocument].
+     */
+    fun restoreIntoEngine(
+        document: MtrLabDocument,
+        initialMode: SimMode = SimMode.SIMULATION,
+        macGenerator: MacAddressGenerator = MacAddressGenerator(oui = 0x000C_29L, initialNic = 1L)
+    ): SimulationEngine {
+        val engine = SimulationEngine(initialMode = initialMode)
+
+        // Step 1: Instantiate all devices and replay IOS configs before wiring links
+        for (snap in document.devices) {
+            val deviceId = DeviceId(snap.id)
+            val device = when (snap.deviceType) {
+                DeviceType.ROUTER -> RouterDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                )
+                DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> SwitchDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                )
+                DeviceType.PC, DeviceType.LAPTOP, DeviceType.SERVER -> PcDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                ).apply {
+                    if (snap.pcIpv4Address != null && snap.pcSubnetMask != null) {
+                        val ip = Ipv4Address.parse(snap.pcIpv4Address)
+                        val mask = SubnetMask.parse(snap.pcSubnetMask)
+                        val gw = snap.pcDefaultGateway?.let { Ipv4Address.parse(it) }
+                        configureIpv4(Ipv4InterfaceAddress(ip, mask), gw)
+                    }
+                }
+                else -> SwitchDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                )
+            }
+
+            engine.topology.addDevice(device)
+
+            if (device is CiscoIosDevice) {
+                if (!snap.runningConfig.isNullOrBlank()) {
+                    device.cli.replayConfigScript(snap.runningConfig)
+                }
+                device.startupConfig = snap.startupConfig
+            }
+        }
+
+        // Step 2: Reconnect all virtual links (auto-triggers IEEE 802.3 L1 negotiation)
+        for (linkSnap in document.links) {
+            engine.topology.connect(
+                deviceAId = DeviceId(linkSnap.deviceA),
+                interfaceA = InterfaceName.parse(linkSnap.interfaceA),
+                deviceBId = DeviceId(linkSnap.deviceB),
+                interfaceB = InterfaceName.parse(linkSnap.interfaceB),
+                cableType = linkSnap.cableType,
+                propagationDelayMs = linkSnap.propagationDelayMs,
+                customLinkId = LinkId(linkSnap.id)
+            )
+        }
+
+        // Step 3: Apply saved power-off states after cabling so links reflect exact power status
+        for (snap in document.devices) {
+            if (!snap.poweredOn) {
+                engine.topology.getDevice(DeviceId(snap.id))?.powerOff()
+            }
+        }
+
+        return engine
+    }
+}

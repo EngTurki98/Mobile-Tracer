@@ -104,6 +104,7 @@ class PcDevice(
         payloadBytes: Int = 32,
         timeoutMs: Long = 2_000L,
         intervalMs: Long = 1_000L,
+        ttl: Int = 128,
         onProbeComplete: (PingProbeResult) -> Unit = {},
         onSessionComplete: (PingSummary) -> Unit = {}
     ): PingSession {
@@ -120,6 +121,7 @@ class PcDevice(
             payloadBytes = payloadBytes,
             timeoutMs = timeoutMs,
             intervalMs = intervalMs,
+            ttl = ttl,
             onProbeComplete = onProbeComplete,
             onSessionComplete = { summary ->
                 activePingSessions.remove(sessionId)
@@ -130,15 +132,86 @@ class PcDevice(
 
         for (seq in 1..count) {
             val sendDelayMs = (seq - 1).toLong() * intervalMs
-            sim.scheduleTimer(
+            val handle = sim.scheduleTimer(
                 deviceId = id,
                 timerKey = "ping-$sessionId-send-$seq",
                 delayMs = sendDelayMs
             ) {
                 sendPingProbe(sim, session, seq)
             }
+            session.scheduledSendHandles.add(handle)
         }
         return session
+    }
+
+    /**
+     * Executes a genuine incrementing-TTL traceroute (`TTL = 1, 2, ..., maxHops`)
+     * using real ICMP Echo Request packets and real ICMP Time Exceeded / Echo Reply responses.
+     */
+    fun startTracert(
+        targetIp: Ipv4Address,
+        maxHops: Int = 15,
+        timeoutMs: Long = 1_000L,
+        onHopComplete: (com.mobiletracer.engine.l3.TracertHop) -> Unit = {},
+        onComplete: (List<com.mobiletracer.engine.l3.TracertHop>) -> Unit = {}
+    ) {
+        val hops = mutableListOf<com.mobiletracer.engine.l3.TracertHop>()
+
+        fun probeHop(currentTtl: Int) {
+            if (!poweredOn || currentTtl > maxHops) {
+                onComplete(hops.toList())
+                return
+            }
+            startPing(
+                targetIp = targetIp,
+                count = 1,
+                payloadBytes = 32,
+                timeoutMs = timeoutMs,
+                intervalMs = 0L,
+                ttl = currentTtl,
+                onProbeComplete = { probe ->
+                    val hop = when (probe.status) {
+                        PingReplyStatus.SUCCESS -> com.mobiletracer.engine.l3.TracertHop(
+                            hopNumber = currentTtl,
+                            responderIp = probe.responderIp,
+                            rttMs = probe.rttMs,
+                            reachedDestination = true,
+                            timedOut = false
+                        )
+                        PingReplyStatus.TTL_EXCEEDED -> com.mobiletracer.engine.l3.TracertHop(
+                            hopNumber = currentTtl,
+                            responderIp = probe.responderIp,
+                            rttMs = probe.rttMs,
+                            reachedDestination = false,
+                            timedOut = false
+                        )
+                        PingReplyStatus.DESTINATION_UNREACHABLE -> com.mobiletracer.engine.l3.TracertHop(
+                            hopNumber = currentTtl,
+                            responderIp = probe.responderIp,
+                            rttMs = probe.rttMs,
+                            reachedDestination = true,
+                            timedOut = false
+                        )
+                        PingReplyStatus.REQUEST_TIMED_OUT -> com.mobiletracer.engine.l3.TracertHop(
+                            hopNumber = currentTtl,
+                            responderIp = null,
+                            rttMs = null,
+                            reachedDestination = false,
+                            timedOut = true
+                        )
+                    }
+                    hops.add(hop)
+                    onHopComplete(hop)
+                    if (hop.reachedDestination || currentTtl >= maxHops) {
+                        onComplete(hops.toList())
+                    } else {
+                        probeHop(currentTtl + 1)
+                    }
+                }
+            )
+        }
+
+        probeHop(1)
     }
 
     private fun sendPingProbe(engine: SimulationEngine, session: PingSession, sequence: Int) {
@@ -224,7 +297,7 @@ class PcDevice(
         val ipv4 = Ipv4Packet(
             srcIp = localCfg.address,
             dstIp = session.targetIp,
-            ttl = 128,
+            ttl = session.ttl,
             identification = ipIdentificationCounter.getAndIncrement(),
             payload = icmp
         )
@@ -471,11 +544,14 @@ class PcDevice(
                 val origDst = icmp.embeddedHeader?.dstIp ?: return
                 val session = activePingSessions.values.firstOrNull { it.targetIp == origDst } ?: return
                 val oldestSeq = session.inFlight.keys.firstOrNull() ?: return
+                val inFlight = session.inFlight[oldestSeq]
+                val rttMs = inFlight?.let { (engine.currentTimeMs - it.sentAtMs).coerceAtLeast(0L) }
                 session.recordProbeResult(
                     PingProbeResult(
                         sequence = oldestSeq,
                         status = PingReplyStatus.TTL_EXCEEDED,
                         responderIp = ipv4.srcIp,
+                        rttMs = rttMs,
                         detail = "ICMP Time Exceeded from ${ipv4.srcIp}"
                     )
                 )

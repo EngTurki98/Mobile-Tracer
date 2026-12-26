@@ -1,0 +1,944 @@
+package com.mobiletracer.app.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.mobiletracer.app.storage.LabFileStorage
+import com.mobiletracer.app.storage.SavedLabInfo
+import com.mobiletracer.engine.cli.PcCommandPrompt
+import com.mobiletracer.engine.device.CiscoIosDevice
+import com.mobiletracer.engine.device.NetworkDevice
+import com.mobiletracer.engine.device.PcDevice
+import com.mobiletracer.engine.device.RouterDevice
+import com.mobiletracer.engine.device.SwitchDevice
+import com.mobiletracer.engine.model.DeviceId
+import com.mobiletracer.engine.model.DeviceType
+import com.mobiletracer.engine.model.InterfaceName
+import com.mobiletracer.engine.model.Ipv4Address
+import com.mobiletracer.engine.model.Ipv4InterfaceAddress
+import com.mobiletracer.engine.model.LinkId
+import com.mobiletracer.engine.model.MacAddressGenerator
+import com.mobiletracer.engine.model.SubnetMask
+import com.mobiletracer.engine.persistence.MtrLabSerializer
+import com.mobiletracer.engine.physical.CableType
+import com.mobiletracer.engine.physical.PortLedState
+import com.mobiletracer.engine.sim.SimMode
+import com.mobiletracer.engine.sim.SimulationEngine
+import com.mobiletracer.engine.sim.SimulationSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class PortOptionUi(
+    val name: InterfaceName,
+    val shortName: String,
+    val canonicalName: String,
+    val isConnected: Boolean,
+    val statusString: String,
+    val ledState: PortLedState
+)
+
+data class DeviceNodeUi(
+    val id: DeviceId,
+    val hostname: String,
+    val deviceType: DeviceType,
+    val x: Float,
+    val y: Float,
+    val poweredOn: Boolean,
+    val primaryIpLabel: String?,
+    val upPortCount: Int,
+    val totalPortCount: Int,
+    val ports: List<PortOptionUi>
+)
+
+data class LinkUi(
+    val id: LinkId,
+    val deviceAId: DeviceId,
+    val interfaceA: InterfaceName,
+    val ledA: PortLedState,
+    val deviceBId: DeviceId,
+    val interfaceB: InterfaceName,
+    val ledB: PortLedState,
+    val cableType: CableType,
+    val isUp: Boolean,
+    val failureReason: String?
+)
+
+data class IosTerminalUiState(
+    val deviceId: DeviceId,
+    val hostname: String,
+    val prompt: String,
+    val inputBuffer: String = "",
+    val lines: List<String> = emptyList()
+)
+
+data class PcDesktopUiState(
+    val deviceId: DeviceId,
+    val hostname: String,
+    val macAddress: String,
+    val linkStatus: String,
+    val ipv4Text: String,
+    val maskText: String,
+    val gatewayText: String,
+    val ipError: String? = null,
+    val ipSavedMessage: String? = null,
+    val cmdInput: String = "",
+    val cmdLines: List<String> = emptyList(),
+    val isCmdRunning: Boolean = false
+)
+
+enum class WorkspaceTool {
+    SELECT_MOVE,
+    CABLE
+}
+
+data class CableDraftState(
+    val cableType: CableType = CableType.AUTO,
+    val sourceDeviceId: DeviceId? = null,
+    val sourceInterface: InterfaceName? = null,
+    val awaitingPortForDeviceId: DeviceId? = null
+)
+
+data class WorkspaceUiState(
+    val labName: String = "Starter Campus LAN",
+    val snapshot: SimulationSnapshot = SimulationSnapshot(mode = SimMode.REALTIME),
+    val devices: List<DeviceNodeUi> = emptyList(),
+    val links: List<LinkUi> = emptyList(),
+    val selectedDeviceId: DeviceId? = null,
+    val openSheetDeviceId: DeviceId? = null,
+    val activeTool: WorkspaceTool = WorkspaceTool.SELECT_MOVE,
+    val cableDraft: CableDraftState = CableDraftState(),
+    val showPortLabels: Boolean = true,
+    val snapToGrid: Boolean = true,
+    val darkMode: Boolean = true,
+    val iosTerminal: IosTerminalUiState? = null,
+    val pcDesktop: PcDesktopUiState? = null,
+    val savedLabs: List<SavedLabInfo> = emptyList(),
+    val statusBanner: String? = null
+)
+
+/**
+ * Primary Phase 3 MVVM ViewModel coordinating the 60fps Compose Topology Canvas,
+ * slide-up Cisco IOS Terminal, PC Desktop Tools, and `.mtr` lab persistence.
+ *
+ * All discrete-event engine execution stays strictly off the main thread on [Dispatchers.Default].
+ */
+class TopologyViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val storage = LabFileStorage(application.applicationContext)
+    private val macGenerator = MacAddressGenerator(oui = 0x000C_29L, initialNic = 0x0020_01L)
+
+    private var engine: SimulationEngine = SimulationEngine(initialMode = SimMode.REALTIME)
+    private var snapshotCollectorJob: Job? = null
+
+    private val iosScrollbacks = mutableMapOf<DeviceId, MutableList<String>>()
+    private val iosInputBuffers = mutableMapOf<DeviceId, String>()
+    private val pcPrompts = mutableMapOf<DeviceId, PcCommandPrompt>()
+    private val pcScrollbacks = mutableMapOf<DeviceId, MutableList<String>>()
+    private val pcCmdInputs = mutableMapOf<DeviceId, String>()
+    private val pcCmdRunning = mutableMapOf<DeviceId, Boolean>()
+
+    private val _uiState = MutableStateFlow(WorkspaceUiState())
+    val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
+
+    init {
+        loadStarterTopology()
+        refreshSavedLabsList()
+    }
+
+    fun loadStarterTopology() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val fresh = SimulationEngine(initialMode = SimMode.REALTIME)
+            val r1 = RouterDevice(
+                id = DeviceId("R1"),
+                hostname = "R1",
+                macGenerator = macGenerator,
+                canvasX = 440f,
+                canvasY = 160f
+            )
+            val sw1 = SwitchDevice(
+                id = DeviceId("SW1"),
+                hostname = "SW1",
+                macGenerator = macGenerator,
+                canvasX = 440f,
+                canvasY = 360f
+            )
+            val pc1 = PcDevice(
+                id = DeviceId("PC1"),
+                hostname = "PC1",
+                macGenerator = macGenerator,
+                canvasX = 240f,
+                canvasY = 560f
+            ).apply {
+                configureIpv4("192.168.1.10", "255.255.255.0", gateway = "192.168.1.1")
+            }
+            val pc2 = PcDevice(
+                id = DeviceId("PC2"),
+                hostname = "PC2",
+                macGenerator = macGenerator,
+                canvasX = 640f,
+                canvasY = 560f
+            ).apply {
+                configureIpv4("192.168.1.20", "255.255.255.0", gateway = "192.168.1.1")
+            }
+
+            fresh.topology.addDevice(r1)
+            fresh.topology.addDevice(sw1)
+            fresh.topology.addDevice(pc1)
+            fresh.topology.addDevice(pc2)
+
+            fresh.topology.connect(
+                r1.id, InterfaceName.gigabitEthernet(0, 0),
+                sw1.id, InterfaceName.gigabitEthernet(0, 1),
+                CableType.COPPER_STRAIGHT_THROUGH,
+                propagationDelayMs = 2L
+            )
+            fresh.topology.connect(
+                pc1.id, pc1.nicName,
+                sw1.id, InterfaceName.fastEthernet(0, 1),
+                CableType.COPPER_STRAIGHT_THROUGH,
+                propagationDelayMs = 2L
+            )
+            fresh.topology.connect(
+                pc2.id, pc2.nicName,
+                sw1.id, InterfaceName.fastEthernet(0, 2),
+                CableType.COPPER_STRAIGHT_THROUGH,
+                propagationDelayMs = 2L
+            )
+
+            attachNewEngine(
+                newEngine = fresh,
+                labName = "Starter Campus LAN",
+                banner = "Loaded Starter Campus LAN — open R1 CLI and run 'no shut' on Gi0/0 to watch the LED turn green!"
+            )
+        }
+    }
+
+    fun createEmptyLab(labName: String = "Untitled Lab") {
+        viewModelScope.launch(Dispatchers.Default) {
+            attachNewEngine(
+                newEngine = SimulationEngine(initialMode = SimMode.REALTIME),
+                labName = labName,
+                banner = "Created empty lab '$labName'."
+            )
+        }
+    }
+
+    private fun attachNewEngine(newEngine: SimulationEngine, labName: String, banner: String?) {
+        engine.stopRealtimeLoop()
+        snapshotCollectorJob?.cancel()
+
+        iosScrollbacks.clear()
+        iosInputBuffers.clear()
+        pcPrompts.clear()
+        pcScrollbacks.clear()
+        pcCmdInputs.clear()
+        pcCmdRunning.clear()
+
+        engine = newEngine
+        engine.startRealtimeLoop(scope = viewModelScope, tickIntervalMs = 20L)
+
+        _uiState.update { current ->
+            current.copy(
+                labName = labName,
+                selectedDeviceId = null,
+                openSheetDeviceId = null,
+                activeTool = WorkspaceTool.SELECT_MOVE,
+                cableDraft = CableDraftState(),
+                iosTerminal = null,
+                pcDesktop = null,
+                statusBanner = banner
+            )
+        }
+        publishTopologyState()
+
+        snapshotCollectorJob = viewModelScope.launch(Dispatchers.Default) {
+            engine.snapshot.collect { snap ->
+                _uiState.update { it.copy(snapshot = snap) }
+            }
+        }
+    }
+
+    fun addDevice(type: DeviceType, worldX: Float, worldY: Float) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val snappedX = snapCoordinate(worldX)
+            val snappedY = snapCoordinate(worldY)
+            val prefix = when (type) {
+                DeviceType.ROUTER -> "R"
+                DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> "SW"
+                else -> "PC"
+            }
+            var idx = 1
+            while (engine.topology.getDevice(DeviceId("$prefix$idx")) != null) {
+                idx++
+            }
+            val id = DeviceId("$prefix$idx")
+            val device: NetworkDevice = when (type) {
+                DeviceType.ROUTER -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                else -> PcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+            }
+            engine.topology.addDevice(device)
+            _uiState.update {
+                it.copy(
+                    selectedDeviceId = id,
+                    statusBanner = "Added ${type.displayName} ${id.value}"
+                )
+            }
+            publishTopologyState()
+        }
+    }
+
+    fun moveDevice(deviceId: DeviceId, newWorldX: Float, newWorldY: Float, snap: Boolean) {
+        val device = engine.topology.getDevice(deviceId) ?: return
+        device.canvasX = if (snap) snapCoordinate(newWorldX) else newWorldX
+        device.canvasY = if (snap) snapCoordinate(newWorldY) else newWorldY
+        publishTopologyState()
+    }
+
+    fun deleteDevice(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.topology.removeDevice(deviceId)
+            iosScrollbacks.remove(deviceId)
+            iosInputBuffers.remove(deviceId)
+            pcPrompts.remove(deviceId)
+            pcScrollbacks.remove(deviceId)
+            _uiState.update { state ->
+                val clearSelection = state.selectedDeviceId == deviceId
+                val clearSheet = state.openSheetDeviceId == deviceId
+                state.copy(
+                    selectedDeviceId = if (clearSelection) null else state.selectedDeviceId,
+                    openSheetDeviceId = if (clearSheet) null else state.openSheetDeviceId,
+                    iosTerminal = if (clearSheet) null else state.iosTerminal,
+                    pcDesktop = if (clearSheet) null else state.pcDesktop,
+                    statusBanner = "Removed device ${deviceId.value}"
+                )
+            }
+            publishTopologyState()
+        }
+    }
+
+    fun disconnectLink(linkId: LinkId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.topology.disconnect(linkId)
+            _uiState.update { it.copy(statusBanner = "Disconnected cable ${linkId.value}") }
+            publishTopologyState()
+        }
+    }
+
+    fun toggleDevicePower(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) ?: return@launch
+            if (device.poweredOn) device.powerOff() else device.powerOn()
+            _uiState.update {
+                it.copy(statusBanner = "${device.hostname} powered ${if (device.poweredOn) "ON" else "OFF"}")
+            }
+            publishTopologyState()
+        }
+    }
+
+    fun selectTool(tool: WorkspaceTool, cableType: CableType = _uiState.value.cableDraft.cableType) {
+        _uiState.update {
+            it.copy(
+                activeTool = tool,
+                cableDraft = CableDraftState(cableType = cableType),
+                statusBanner = if (tool == WorkspaceTool.CABLE) {
+                    "Cable mode (${cableType.displayName}): tap first device"
+                } else {
+                    null
+                }
+            )
+        }
+    }
+
+    fun onDeviceTapped(deviceId: DeviceId) {
+        val state = _uiState.value
+        if (state.activeTool == WorkspaceTool.CABLE) {
+            handleCableDeviceTap(deviceId)
+            return
+        }
+        _uiState.update { it.copy(selectedDeviceId = deviceId) }
+        openDeviceConsole(deviceId)
+    }
+
+    fun onCanvasBackgroundTapped() {
+        _uiState.update {
+            it.copy(
+                selectedDeviceId = null,
+                cableDraft = if (it.activeTool == WorkspaceTool.CABLE) {
+                    CableDraftState(cableType = it.cableDraft.cableType)
+                } else {
+                    it.cableDraft
+                }
+            )
+        }
+    }
+
+    private fun handleCableDeviceTap(deviceId: DeviceId) {
+        val draft = _uiState.value.cableDraft
+        val device = engine.topology.getDevice(deviceId) ?: return
+        val freePorts = device.interfaces.values.filter { it.connectedLinkId == null }
+        if (freePorts.isEmpty()) {
+            _uiState.update { it.copy(statusBanner = "${device.hostname} has no available free ports.") }
+            return
+        }
+
+        // AUTO cable picks first free port automatically for ultra-fast mobile cabling
+        if (draft.cableType == CableType.AUTO) {
+            val chosenPort = freePorts.first().name
+            completeCablePortSelection(deviceId, chosenPort)
+            return
+        }
+
+        // Explicit cable types let the user pick the exact port via a clean port picker sheet
+        if (freePorts.size == 1) {
+            completeCablePortSelection(deviceId, freePorts.first().name)
+        } else {
+            _uiState.update {
+                it.copy(cableDraft = draft.copy(awaitingPortForDeviceId = deviceId))
+            }
+        }
+    }
+
+    fun onCablePortPicked(deviceId: DeviceId, interfaceName: InterfaceName) {
+        completeCablePortSelection(deviceId, interfaceName)
+    }
+
+    fun dismissCablePortPicker() {
+        _uiState.update { it.copy(cableDraft = it.cableDraft.copy(awaitingPortForDeviceId = null)) }
+    }
+
+    private fun completeCablePortSelection(deviceId: DeviceId, interfaceName: InterfaceName) {
+        val draft = _uiState.value.cableDraft
+        if (draft.sourceDeviceId == null || draft.sourceInterface == null) {
+            _uiState.update {
+                it.copy(
+                    cableDraft = draft.copy(
+                        sourceDeviceId = deviceId,
+                        sourceInterface = interfaceName,
+                        awaitingPortForDeviceId = null
+                    ),
+                    statusBanner = "Selected ${deviceId.value}:${interfaceName.shortName}. Tap destination device."
+                )
+            }
+            return
+        }
+
+        if (draft.sourceDeviceId == deviceId && draft.sourceInterface == interfaceName) {
+            _uiState.update {
+                it.copy(
+                    cableDraft = CableDraftState(cableType = draft.cableType),
+                    statusBanner = "Cannot connect an interface to itself."
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            val result = runCatching {
+                engine.topology.connect(
+                    deviceAId = draft.sourceDeviceId,
+                    interfaceA = draft.sourceInterface,
+                    deviceBId = deviceId,
+                    interfaceB = interfaceName,
+                    cableType = draft.cableType,
+                    propagationDelayMs = 2L
+                )
+            }
+            val msg = result.fold(
+                onSuccess = { link ->
+                    val status = if (link.isUp) "UP" else "DOWN (${link.lastFailureReason ?: "admin down"})"
+                    "Connected ${draft.sourceDeviceId.value}:${draft.sourceInterface.shortName} ↔ ${deviceId.value}:${interfaceName.shortName} [$status]"
+                },
+                onFailure = { err -> err.message ?: "Failed to connect cable" }
+            )
+            _uiState.update {
+                it.copy(
+                    cableDraft = CableDraftState(cableType = draft.cableType),
+                    statusBanner = msg
+                )
+            }
+            publishTopologyState()
+        }
+    }
+
+    fun openDeviceConsole(deviceId: DeviceId) {
+        val device = engine.topology.getDevice(deviceId) ?: return
+        when (device) {
+            is CiscoIosDevice -> {
+                val lines = iosScrollbacks.getOrPut(deviceId) {
+                    mutableListOf(
+                        "Cisco IOS Software, ${device.deviceType.modelNumber}, Version ${device.iosVersion}",
+                        "Connected to ${device.hostname} console0. Press '?' for context-sensitive help.",
+                        ""
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        selectedDeviceId = deviceId,
+                        openSheetDeviceId = deviceId,
+                        pcDesktop = null,
+                        iosTerminal = IosTerminalUiState(
+                            deviceId = deviceId,
+                            hostname = device.hostname,
+                            prompt = device.cli.prompt,
+                            inputBuffer = iosInputBuffers[deviceId].orEmpty(),
+                            lines = lines.toList()
+                        )
+                    )
+                }
+            }
+            is PcDevice -> {
+                val lines = pcScrollbacks.getOrPut(deviceId) {
+                    mutableListOf(
+                        "Mobile Tracer PC Command Prompt [Version 1.0]",
+                        "Type 'help' for commands (ipconfig, arp -a, ping, tracert).",
+                        ""
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        selectedDeviceId = deviceId,
+                        openSheetDeviceId = deviceId,
+                        iosTerminal = null,
+                        pcDesktop = buildPcDesktopState(device, lines)
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeDeviceConsole() {
+        _uiState.update {
+            it.copy(openSheetDeviceId = null, iosTerminal = null, pcDesktop = null)
+        }
+    }
+
+    // --- Cisco IOS CLI Terminal Interactions ---
+
+    fun updateIosInput(deviceId: DeviceId, newText: String) {
+        // Trigger authentic live `?` help the moment the user types `?` on the Android keyboard!
+        if (newText.endsWith("?")) {
+            triggerIosHelp(deviceId, newText)
+            return
+        }
+        iosInputBuffers[deviceId] = newText
+        _uiState.update { state ->
+            val term = state.iosTerminal?.takeIf { it.deviceId == deviceId } ?: return@update state
+            state.copy(iosTerminal = term.copy(inputBuffer = newText))
+        }
+    }
+
+    fun submitIosCommand(deviceId: DeviceId, explicitCommand: String? = null) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@launch
+            val cmd = explicitCommand ?: iosInputBuffers[deviceId].orEmpty()
+            val promptBefore = device.cli.prompt
+            val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
+
+            scrollback.add("$promptBefore$cmd")
+            val result = device.cli.execute(cmd)
+            if (result.output.isNotEmpty()) {
+                scrollback.addAll(result.output.lines())
+            }
+            trimScrollback(scrollback)
+            iosInputBuffers[deviceId] = ""
+
+            publishTopologyState()
+            refreshOpenTerminal(device)
+        }
+    }
+
+    fun triggerIosHelp(deviceId: DeviceId, currentBuffer: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@launch
+            val promptBefore = device.cli.prompt
+            val displayWithQ = if (currentBuffer.endsWith("?")) currentBuffer else "$currentBuffer?"
+            val helpRes = device.cli.help(displayWithQ)
+            val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
+            scrollback.add("$promptBefore$displayWithQ")
+            if (helpRes.output.isNotEmpty()) {
+                scrollback.addAll(helpRes.output.lines())
+            }
+            trimScrollback(scrollback)
+            iosInputBuffers[deviceId] = helpRes.restoredBuffer
+            refreshOpenTerminal(device)
+        }
+    }
+
+    fun triggerIosTab(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@launch
+            val current = iosInputBuffers[deviceId].orEmpty()
+            val tabRes = device.cli.tabComplete(current)
+            iosInputBuffers[deviceId] = tabRes.completedLine
+            refreshOpenTerminal(device)
+        }
+    }
+
+    fun triggerIosCtrlZ(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@launch
+            val promptBefore = device.cli.prompt
+            val current = iosInputBuffers[deviceId].orEmpty()
+            val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
+            scrollback.add("$promptBefore$current^Z")
+            val res = device.cli.handleCtrlZ()
+            if (res.output.isNotEmpty()) {
+                scrollback.addAll(res.output.lines())
+            }
+            trimScrollback(scrollback)
+            iosInputBuffers[deviceId] = ""
+            refreshOpenTerminal(device)
+        }
+    }
+
+    fun triggerIosCtrlC(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@launch
+            val promptBefore = device.cli.prompt
+            val current = iosInputBuffers[deviceId].orEmpty()
+            val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
+            val res = device.cli.handleCtrlC(current)
+            scrollback.add("$promptBefore${res.output}")
+            trimScrollback(scrollback)
+            iosInputBuffers[deviceId] = ""
+            refreshOpenTerminal(device)
+        }
+    }
+
+    fun triggerIosHistoryUp(deviceId: DeviceId) {
+        val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return
+        val next = device.cli.historyUp(iosInputBuffers[deviceId].orEmpty())
+        iosInputBuffers[deviceId] = next
+        refreshOpenTerminal(device)
+    }
+
+    fun triggerIosHistoryDown(deviceId: DeviceId) {
+        val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return
+        val next = device.cli.historyDown(iosInputBuffers[deviceId].orEmpty())
+        iosInputBuffers[deviceId] = next
+        refreshOpenTerminal(device)
+    }
+
+    fun appendIosPipeChar(deviceId: DeviceId) {
+        val current = iosInputBuffers[deviceId].orEmpty()
+        val updated = if (current.endsWith(" ") || current.isEmpty()) "$current| " else "$current | "
+        iosInputBuffers[deviceId] = updated
+        val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return
+        refreshOpenTerminal(device)
+    }
+
+    private fun refreshOpenTerminal(device: CiscoIosDevice) {
+        val lines = iosScrollbacks[device.id].orEmpty().toList()
+        val buffer = iosInputBuffers[device.id].orEmpty()
+        _uiState.update { state ->
+            if (state.openSheetDeviceId != device.id) return@update state
+            state.copy(
+                iosTerminal = IosTerminalUiState(
+                    deviceId = device.id,
+                    hostname = device.hostname,
+                    prompt = device.cli.prompt,
+                    inputBuffer = buffer,
+                    lines = lines
+                )
+            )
+        }
+    }
+
+    // --- PC Desktop Tools Interactions ---
+
+    fun applyPcIpConfig(deviceId: DeviceId, ipText: String, maskText: String, gatewayText: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@launch
+            val parsedIp = Ipv4Address.parseOrNull(ipText.trim())
+            val parsedMask = SubnetMask.parseOrNull(maskText.trim())
+            val trimmedGw = gatewayText.trim()
+            val parsedGw = if (trimmedGw.isEmpty()) null else Ipv4Address.parseOrNull(trimmedGw)
+
+            val errorMsg = when {
+                parsedIp == null -> "Invalid IPv4 address: '$ipText'"
+                parsedMask == null -> "Invalid contiguous subnet mask: '$maskText'"
+                trimmedGw.isNotEmpty() && parsedGw == null -> "Invalid gateway IPv4 address: '$gatewayText'"
+                else -> null
+            }
+
+            if (errorMsg != null) {
+                _uiState.update { state ->
+                    val currentPc = state.pcDesktop?.takeIf { it.deviceId == deviceId } ?: return@update state
+                    state.copy(pcDesktop = currentPc.copy(ipError = errorMsg, ipSavedMessage = null))
+                }
+                return@launch
+            }
+
+            pc.configureIpv4(Ipv4InterfaceAddress(parsedIp!!, parsedMask!!), parsedGw)
+            publishTopologyState()
+            _uiState.update { state ->
+                if (state.openSheetDeviceId != deviceId) return@update state
+                val lines = pcScrollbacks[deviceId].orEmpty()
+                state.copy(
+                    pcDesktop = buildPcDesktopState(pc, lines).copy(
+                        ipError = null,
+                        ipSavedMessage = "Applied ${parsedIp}/${parsedMask.prefixLength}"
+                    )
+                )
+            }
+        }
+    }
+
+    fun updatePcCmdInput(deviceId: DeviceId, text: String) {
+        pcCmdInputs[deviceId] = text
+        _uiState.update { state ->
+            val current = state.pcDesktop?.takeIf { it.deviceId == deviceId } ?: return@update state
+            state.copy(pcDesktop = current.copy(cmdInput = text))
+        }
+    }
+
+    fun submitPcCommand(deviceId: DeviceId, explicitCmd: String? = null) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@launch
+            val prompt = pcPrompts.getOrPut(deviceId) { PcCommandPrompt(pc) }
+            val cmd = explicitCmd ?: pcCmdInputs[deviceId].orEmpty()
+            val scrollback = pcScrollbacks.getOrPut(deviceId) { mutableListOf() }
+
+            scrollback.add("C:\\> $cmd")
+            pcCmdInputs[deviceId] = ""
+
+            val result = prompt.execute(
+                rawCommand = cmd,
+                onAsyncLine = { line ->
+                    scrollback.add(line)
+                    trimScrollback(scrollback)
+                    refreshOpenPcDesktop(pc)
+                },
+                onAsyncComplete = {
+                    pcCmdRunning[deviceId] = false
+                    refreshOpenPcDesktop(pc)
+                }
+            )
+
+            if (result.clearScreen) {
+                scrollback.clear()
+            } else if (result.immediateOutput.isNotEmpty()) {
+                scrollback.addAll(result.immediateOutput.lines())
+            }
+            trimScrollback(scrollback)
+            pcCmdRunning[deviceId] = result.isAsyncRunning
+            refreshOpenPcDesktop(pc)
+        }
+    }
+
+    fun cancelPcCommand(deviceId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val pc = engine.topology.getDevice(deviceId) as? PcDevice ?: return@launch
+            val prompt = pcPrompts[deviceId] ?: return@launch
+            val scrollback = pcScrollbacks.getOrPut(deviceId) { mutableListOf() }
+            prompt.cancelActiveCommand { line -> scrollback.add(line) }
+            pcCmdRunning[deviceId] = false
+            trimScrollback(scrollback)
+            refreshOpenPcDesktop(pc)
+        }
+    }
+
+    private fun refreshOpenPcDesktop(pc: PcDevice) {
+        val lines = pcScrollbacks[pc.id].orEmpty().toList()
+        _uiState.update { state ->
+            if (state.openSheetDeviceId != pc.id) return@update state
+            state.copy(pcDesktop = buildPcDesktopState(pc, lines))
+        }
+    }
+
+    private fun buildPcDesktopState(pc: PcDevice, lines: List<String>): PcDesktopUiState =
+        PcDesktopUiState(
+            deviceId = pc.id,
+            hostname = pc.hostname,
+            macAddress = pc.nic.macAddress.toCiscoString(),
+            linkStatus = pc.nic.ciscoStatusString,
+            ipv4Text = pc.ipv4Address?.address?.toDottedDecimal().orEmpty(),
+            maskText = pc.ipv4Address?.mask?.toDottedDecimal() ?: "255.255.255.0",
+            gatewayText = pc.defaultGateway?.toDottedDecimal().orEmpty(),
+            cmdInput = pcCmdInputs[pc.id].orEmpty(),
+            cmdLines = lines.toList(),
+            isCmdRunning = pcCmdRunning[pc.id] == true
+        )
+
+    // --- .mtr Lab Save / Load ---
+
+    fun saveCurrentLab(labName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleanName = labName.trim().ifEmpty { _uiState.value.labName }
+            val doc = MtrLabSerializer.captureFromEngine(engine, labName = cleanName)
+            val bytes = MtrLabSerializer.encodeToMtrBytes(doc)
+            val saved = storage.saveLab(cleanName, bytes)
+            val all = storage.listSavedLabs()
+            _uiState.update {
+                it.copy(
+                    labName = cleanName,
+                    savedLabs = all,
+                    statusBanner = "Saved '${saved.fileName}' (${saved.sizeBytes} bytes)"
+                )
+            }
+        }
+    }
+
+    fun loadSavedLab(fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val bytes = storage.loadLab(fileName)
+                val doc = MtrLabSerializer.decodeFromMtrBytes(bytes)
+                doc to MtrLabSerializer.restoreIntoEngine(doc, initialMode = SimMode.REALTIME)
+            }
+            result.fold(
+                onSuccess = { (doc, restored) ->
+                    attachNewEngine(
+                        newEngine = restored,
+                        labName = doc.labName,
+                        banner = "Loaded '${doc.labName}' (${doc.devices.size} devices, ${doc.links.size} links)"
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(statusBanner = "Failed to load '$fileName': ${err.message}") }
+                }
+            )
+        }
+    }
+
+    fun deleteSavedLab(fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            storage.deleteLab(fileName)
+            refreshSavedLabsList()
+        }
+    }
+
+    fun exportCurrentLabToUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val doc = MtrLabSerializer.captureFromEngine(engine, labName = _uiState.value.labName)
+            val ok = storage.exportToUri(uri, MtrLabSerializer.encodeToMtrBytes(doc))
+            _uiState.update {
+                it.copy(statusBanner = if (ok) "Exported .mtr lab archive" else "Failed to export .mtr file")
+            }
+        }
+    }
+
+    fun importLabFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bytes = storage.importFromUri(uri)
+            if (bytes == null) {
+                _uiState.update { it.copy(statusBanner = "Could not read selected .mtr file") }
+                return@launch
+            }
+            runCatching {
+                val doc = MtrLabSerializer.decodeFromMtrBytes(bytes)
+                doc to MtrLabSerializer.restoreIntoEngine(doc, initialMode = SimMode.REALTIME)
+            }.fold(
+                onSuccess = { (doc, restored) ->
+                    attachNewEngine(restored, doc.labName, "Imported '${doc.labName}'")
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(statusBanner = "Invalid .mtr file: ${err.message}") }
+                }
+            )
+        }
+    }
+
+    fun togglePortLabels() {
+        _uiState.update { it.copy(showPortLabels = !it.showPortLabels) }
+    }
+
+    fun toggleSnapToGrid() {
+        _uiState.update { it.copy(snapToGrid = !it.snapToGrid) }
+    }
+
+    fun toggleTheme() {
+        _uiState.update { it.copy(darkMode = !it.darkMode) }
+    }
+
+    fun dismissBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    private fun refreshSavedLabsList() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val labs = storage.listSavedLabs()
+            _uiState.update { it.copy(savedLabs = labs) }
+        }
+    }
+
+    private fun publishTopologyState() {
+        val deviceNodes = engine.topology.devices.values.map { device ->
+            val ports = device.interfaces.values
+                .sortedBy { it.name }
+                .map { iface ->
+                    PortOptionUi(
+                        name = iface.name,
+                        shortName = iface.name.shortName,
+                        canonicalName = iface.name.canonical,
+                        isConnected = iface.connectedLinkId != null,
+                        statusString = iface.ciscoStatusString,
+                        ledState = iface.ledState
+                    )
+                }
+            val primaryIp = when (device) {
+                is PcDevice -> device.ipv4Address?.toCidrString()
+                else -> device.interfaces.values.firstOrNull { it.ipAddress != null }?.ipAddress?.toCidrString()
+            }
+            DeviceNodeUi(
+                id = device.id,
+                hostname = device.hostname,
+                deviceType = device.deviceType,
+                x = device.canvasX,
+                y = device.canvasY,
+                poweredOn = device.poweredOn,
+                primaryIpLabel = primaryIp,
+                upPortCount = ports.count { it.ledState == PortLedState.GREEN_UP },
+                totalPortCount = ports.size,
+                ports = ports
+            )
+        }
+
+        val linkUis = engine.topology.links.values.mapNotNull { link ->
+            val devA = engine.topology.getDevice(link.endpointADeviceId) ?: return@mapNotNull null
+            val devB = engine.topology.getDevice(link.endpointBDeviceId) ?: return@mapNotNull null
+            val ifA = devA.getInterface(link.endpointAInterface) ?: return@mapNotNull null
+            val ifB = devB.getInterface(link.endpointBInterface) ?: return@mapNotNull null
+            LinkUi(
+                id = link.id,
+                deviceAId = link.endpointADeviceId,
+                interfaceA = link.endpointAInterface,
+                ledA = ifA.ledState,
+                deviceBId = link.endpointBDeviceId,
+                interfaceB = link.endpointBInterface,
+                ledB = ifB.ledState,
+                cableType = link.cableType,
+                isUp = link.isUp,
+                failureReason = link.lastFailureReason
+            )
+        }
+
+        _uiState.update { state ->
+            state.copy(devices = deviceNodes, links = linkUis)
+        }
+    }
+
+    private fun snapCoordinate(value: Float): Float {
+        if (!_uiState.value.snapToGrid) return value
+        val grid = 40f
+        return kotlin.math.round(value / grid) * grid
+    }
+
+    private fun trimScrollback(lines: MutableList<String>) {
+        while (lines.size > 300) {
+            lines.removeAt(0)
+        }
+    }
+
+    override fun onCleared() {
+        engine.stopRealtimeLoop()
+        super.onCleared()
+    }
+}

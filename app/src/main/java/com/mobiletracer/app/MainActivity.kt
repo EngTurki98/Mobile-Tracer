@@ -2,62 +2,107 @@ package com.mobiletracer.app
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Label
+import androidx.compose.material.icons.filled.Cable
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.NetworkPing
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mobiletracer.app.ui.canvas.TopologyCanvas
+import com.mobiletracer.app.ui.console.IosTerminalPanel
+import com.mobiletracer.app.ui.console.PcDesktopPanel
+import com.mobiletracer.app.ui.dialogs.DeviceLinksDialog
+import com.mobiletracer.app.ui.dialogs.LabStorageDialog
+import com.mobiletracer.app.ui.dialogs.PortPickerDialog
 import com.mobiletracer.app.ui.theme.MobileTracerTheme
-import com.mobiletracer.app.viewmodel.EngineDashboardState
-import com.mobiletracer.app.viewmodel.LabEngineViewModel
+import com.mobiletracer.app.viewmodel.DeviceNodeUi
+import com.mobiletracer.app.viewmodel.TopologyViewModel
+import com.mobiletracer.app.viewmodel.WorkspaceTool
+import com.mobiletracer.app.viewmodel.WorkspaceUiState
+import com.mobiletracer.engine.model.DeviceType
+import com.mobiletracer.engine.physical.CableType
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val viewModel: LabEngineViewModel = viewModel()
+            val viewModel: TopologyViewModel = viewModel()
             val state by viewModel.uiState.collectAsState()
+
+            val exportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+            ) { uri ->
+                if (uri != null) viewModel.exportCurrentLabToUri(uri)
+            }
+
+            val importLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) viewModel.importLabFromUri(uri)
+            }
+
             MobileTracerTheme(darkTheme = state.darkMode) {
-                EngineVerificationScreen(
+                MobileTracerWorkspaceScreen(
                     state = state,
-                    onPingClick = viewModel::triggerPingPc1ToPc2,
-                    onTogglePortClick = viewModel::toggleSwitchPortFa02Shutdown,
-                    onClearTablesClick = viewModel::clearDynamicTables,
-                    onToggleTheme = viewModel::toggleTheme
+                    viewModel = viewModel,
+                    onExportMtr = { exportLauncher.launch("${state.labName}.mtr") },
+                    onImportMtr = { importLauncher.launch(arrayOf("*/*")) }
                 )
             }
         }
@@ -66,34 +111,65 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun EngineVerificationScreen(
-    state: EngineDashboardState,
-    onPingClick: () -> Unit,
-    onTogglePortClick: () -> Unit,
-    onClearTablesClick: () -> Unit,
-    onToggleTheme: () -> Unit
+private fun MobileTracerWorkspaceScreen(
+    state: WorkspaceUiState,
+    viewModel: TopologyViewModel,
+    onExportMtr: () -> Unit,
+    onImportMtr: () -> Unit
 ) {
+    var showLabDialog by remember { mutableStateOf(false) }
+    var showDeviceLinksDialog by remember { mutableStateOf(false) }
+
+    val selectedDevice = state.devices.firstOrNull { it.id == state.selectedDeviceId }
+    val sheetDevice = state.devices.firstOrNull { it.id == state.openSheetDeviceId }
+    val awaitingPortDevice = state.devices.firstOrNull { it.id == state.cableDraft.awaitingPortForDeviceId }
+
     Scaffold(
+        modifier = Modifier.imePadding(),
         topBar = {
             TopAppBar(
                 title = {
                     Column {
                         Text(
-                            text = "Mobile Tracer",
-                            fontWeight = FontWeight.Bold
+                            text = state.labName,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Phase 1 Engine Kernel • Real L1/L2/L3 Stack",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "${state.devices.size} dev • ${state.links.size} links • TX ${state.snapshot.totalFramesTransmitted}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 actions = {
-                    IconButton(onClick = onToggleTheme) {
+                    IconButton(onClick = viewModel::togglePortLabels) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Label,
+                            contentDescription = "Toggle port labels",
+                            tint = if (state.showPortLabels) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = viewModel::toggleSnapToGrid) {
+                        Icon(
+                            imageVector = Icons.Default.GridOn,
+                            contentDescription = "Toggle snap to grid",
+                            tint = if (state.snapToGrid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = { showLabDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = "Save or load .mtr lab"
+                        )
+                    }
+                    IconButton(onClick = viewModel::toggleTheme) {
                         Icon(
                             imageVector = if (state.darkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Toggle theme"
+                            contentDescription = "Toggle dark/light theme"
                         )
                     }
                 }
@@ -104,104 +180,251 @@ private fun EngineVerificationScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            SectionCard(title = "Discrete-Event Engine Telemetry") {
-                Text(
-                    text = "Sim Clock: ${state.snapshot.currentTimeMs} ms  |  Mode: ${state.snapshot.mode}  |  Events: ${state.snapshot.processedEventCount}",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "TX Frames: ${state.snapshot.totalFramesTransmitted}  |  Dropped: ${state.snapshot.totalFramesDropped}",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "PC1 (192.168.1.10/24) <---> SW1 Fa0/1 [${state.sw1Fa01Status}]",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp
-                )
-                Text(
-                    text = "PC2 (192.168.1.20/24) <---> SW1 Fa0/2 [${state.sw1Fa02Status}]",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onPingClick,
-                    enabled = !state.isPingRunning,
-                    modifier = Modifier.weight(1f)
+            // Optional Live Status Banner
+            if (state.statusBanner != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.NetworkPing, contentDescription = null)
-                    Text(" Ping PC1→PC2", maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = onTogglePortClick,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null)
-                    Text(if (state.sw1Fa02AdminDown) " no shut Fa0/2" else " shut Fa0/2", maxLines = 1)
-                }
-            }
-
-            OutlinedButton(
-                onClick = onClearTablesClick,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = null)
-                Text(" Clear Dynamic MAC / ARP / Traces")
-            }
-
-            SectionCard(title = "PC1 Command Output (Live ICMP)") {
-                Text(
-                    text = state.pingLog,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp
-                )
-            }
-
-            SectionCard(title = "SW1 MAC Address Table (Live CAM)") {
-                Text(
-                    text = state.switchMacTableText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-            }
-
-            SectionCard(title = "PC1 ARP Cache") {
-                Text(
-                    text = state.pc1ArpTableText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-            }
-
-            SectionCard(title = "Recent Packet Traces (${state.recentTraces.size})") {
-                if (state.recentTraces.isEmpty()) {
                     Text(
-                        text = "No frames transmitted yet.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = state.statusBanner,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
-                } else {
-                    state.recentTraces.take(10).forEach { trace ->
-                        Text(
-                            text = "[${trace.timestampMs}ms] ${trace.deviceId.value}:${trace.interfaceName?.shortName ?: "-"} ${trace.action.name} (${trace.protocolTag}) — ${trace.summary}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
-                        )
+                    TextButton(onClick = viewModel::dismissBanner) {
+                        Text("OK", fontSize = 11.sp)
                     }
+                }
+            }
+
+            // Split-Screen Top Half (or Full Screen when console is closed): 60fps Topology Canvas
+            val hasConsoleOpen = state.iosTerminal != null || state.pcDesktop != null
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(if (hasConsoleOpen) 0.45f else 1f)
+            ) {
+                TopologyCanvas(
+                    devices = state.devices,
+                    links = state.links,
+                    selectedDeviceId = state.selectedDeviceId,
+                    activeTool = state.activeTool,
+                    cableDraft = state.cableDraft,
+                    showPortLabels = state.showPortLabels,
+                    snapToGrid = state.snapToGrid,
+                    darkMode = state.darkMode,
+                    onDeviceTap = viewModel::onDeviceTapped,
+                    onCanvasBackgroundTap = viewModel::onCanvasBackgroundTapped,
+                    onDeviceMoved = viewModel::moveDevice
+                )
+
+                // Floating Selected-Device Quick Action Pill when console is closed
+                if (!hasConsoleOpen && selectedDevice != null) {
+                    SelectedDeviceActionBar(
+                        device = selectedDevice,
+                        onOpenConsole = { viewModel.openDeviceConsole(selectedDevice.id) },
+                        onTogglePower = { viewModel.toggleDevicePower(selectedDevice.id) },
+                        onManageCables = { showDeviceLinksDialog = true },
+                        onDelete = { viewModel.deleteDevice(selectedDevice.id) },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp, start = 12.dp, end = 12.dp)
+                    )
+                }
+            }
+
+            // Split-Screen Bottom Half: Cisco IOS Terminal OR PC Desktop Tools OR Device/Cable Dock
+            if (state.iosTerminal != null && sheetDevice != null) {
+                HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary)
+                IosTerminalPanel(
+                    state = state.iosTerminal,
+                    poweredOn = sheetDevice.poweredOn,
+                    onInputChanged = { viewModel.updateIosInput(sheetDevice.id, it) },
+                    onSubmitCommand = { viewModel.submitIosCommand(sheetDevice.id, it) },
+                    onTab = { viewModel.triggerIosTab(sheetDevice.id) },
+                    onHelp = { viewModel.triggerIosHelp(sheetDevice.id, state.iosTerminal.inputBuffer) },
+                    onPipe = { viewModel.appendIosPipeChar(sheetDevice.id) },
+                    onCtrlZ = { viewModel.triggerIosCtrlZ(sheetDevice.id) },
+                    onCtrlC = { viewModel.triggerIosCtrlC(sheetDevice.id) },
+                    onHistoryUp = { viewModel.triggerIosHistoryUp(sheetDevice.id) },
+                    onHistoryDown = { viewModel.triggerIosHistoryDown(sheetDevice.id) },
+                    onTogglePower = { viewModel.toggleDevicePower(sheetDevice.id) },
+                    onClose = viewModel::closeDeviceConsole,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.55f)
+                )
+            } else if (state.pcDesktop != null && sheetDevice != null) {
+                HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary)
+                PcDesktopPanel(
+                    state = state.pcDesktop,
+                    poweredOn = sheetDevice.poweredOn,
+                    onApplyIpConfig = { ip, mask, gw -> viewModel.applyPcIpConfig(sheetDevice.id, ip, mask, gw) },
+                    onCmdInputChanged = { viewModel.updatePcCmdInput(sheetDevice.id, it) },
+                    onSubmitCmd = { viewModel.submitPcCommand(sheetDevice.id, it) },
+                    onCancelCmd = { viewModel.cancelPcCommand(sheetDevice.id) },
+                    onTogglePower = { viewModel.toggleDevicePower(sheetDevice.id) },
+                    onClose = viewModel::closeDeviceConsole,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.55f)
+                )
+            } else {
+                BottomPaletteDock(
+                    state = state,
+                    onAddDevice = { type ->
+                        val offsetIndex = state.devices.size % 6
+                        val x = 160f + (offsetIndex * 80f)
+                        val y = 200f + ((state.devices.size / 6) * 120f)
+                        viewModel.addDevice(type, x, y)
+                    },
+                    onSelectTool = viewModel::selectTool
+                )
+            }
+        }
+    }
+
+    if (awaitingPortDevice != null) {
+        PortPickerDialog(
+            device = awaitingPortDevice,
+            onPortSelected = { port -> viewModel.onCablePortPicked(awaitingPortDevice.id, port) },
+            onDismiss = viewModel::dismissCablePortPicker
+        )
+    }
+
+    if (showDeviceLinksDialog && selectedDevice != null) {
+        DeviceLinksDialog(
+            device = selectedDevice,
+            links = state.links,
+            onDisconnect = viewModel::disconnectLink,
+            onDismiss = { showDeviceLinksDialog = false }
+        )
+    }
+
+    if (showLabDialog) {
+        LabStorageDialog(
+            currentLabName = state.labName,
+            savedLabs = state.savedLabs,
+            onSaveLab = viewModel::saveCurrentLab,
+            onLoadLab = viewModel::loadSavedLab,
+            onDeleteLab = viewModel::deleteSavedLab,
+            onLoadStarter = viewModel::loadStarterTopology,
+            onNewEmptyLab = viewModel::createEmptyLab,
+            onExportMtr = onExportMtr,
+            onImportMtr = onImportMtr,
+            onDismiss = { showLabDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SelectedDeviceActionBar(
+    device: DeviceNodeUi,
+    onOpenConsole: () -> Unit,
+    onTogglePower: () -> Unit,
+    onManageCables: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        tonalElevation = 6.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = device.hostname,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 6.dp)
+            )
+            IconButton(onClick = onOpenConsole) {
+                Icon(Icons.Default.Terminal, contentDescription = "Open CLI or Desktop")
+            }
+            IconButton(onClick = onManageCables) {
+                Icon(Icons.Default.LinkOff, contentDescription = "Manage cables")
+            }
+            IconButton(onClick = onTogglePower) {
+                Icon(
+                    imageVector = Icons.Default.PowerSettingsNew,
+                    contentDescription = "Toggle power",
+                    tint = if (device.poweredOn) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = "Delete device",
+                    tint = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomPaletteDock(
+    state: WorkspaceUiState,
+    onAddDevice: (DeviceType) -> Unit,
+    onSelectTool: (WorkspaceTool, CableType) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 6.dp
+    ) {
+        Column(modifier = Modifier.padding(vertical = 8.dp)) {
+            HorizontalDivider()
+            Spacer(modifier = Modifier.size(6.dp))
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item {
+                    FilterChip(
+                        selected = state.activeTool == WorkspaceTool.SELECT_MOVE,
+                        onClick = { onSelectTool(WorkspaceTool.SELECT_MOVE, state.cableDraft.cableType) },
+                        label = { Text("Select") },
+                        leadingIcon = { Icon(Icons.Default.TouchApp, null, modifier = Modifier.size(16.dp)) }
+                    )
+                }
+                item {
+                    DockAddButton("Router", Icons.Default.Router) { onAddDevice(DeviceType.ROUTER) }
+                }
+                item {
+                    DockAddButton("Switch", Icons.Default.Hub) { onAddDevice(DeviceType.SWITCH_L2) }
+                }
+                item {
+                    DockAddButton("PC", Icons.Default.Computer) { onAddDevice(DeviceType.PC) }
+                }
+                val cables = listOf(
+                    "Auto Cable" to CableType.AUTO,
+                    "Straight" to CableType.COPPER_STRAIGHT_THROUGH,
+                    "Crossover" to CableType.COPPER_CROSSOVER,
+                    "Fiber" to CableType.FIBER
+                )
+                items(cables) { (label, cableType) ->
+                    val isSelected = state.activeTool == WorkspaceTool.CABLE && state.cableDraft.cableType == cableType
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onSelectTool(WorkspaceTool.CABLE, cableType) },
+                        label = { Text(label) },
+                        leadingIcon = { Icon(Icons.Default.Cable, null, modifier = Modifier.size(16.dp)) }
+                    )
                 }
             }
         }
@@ -209,25 +432,24 @@ private fun EngineVerificationScreen(
 }
 
 @Composable
-private fun SectionCard(
-    title: String,
-    content: @Composable () -> Unit
+private fun DockAddButton(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant
-        )
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            content()
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("+ $label", fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
