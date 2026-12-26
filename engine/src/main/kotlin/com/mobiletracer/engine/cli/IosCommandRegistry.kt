@@ -289,6 +289,7 @@ object IosCommandRegistry {
                     }
                 )
             }
+            IosPhase4Commands.addShowCommands(this)
         }
     }
 
@@ -626,21 +627,41 @@ object IosCommandRegistry {
                 matcher = CliMatcher.IntRangeArg("vlanId", 1, 4094, helpText = "ISL VLAN IDs 1-4094"),
                 negatable = true,
                 executor = { ctx ->
+                    val sw = ctx.device as? SwitchDevice
+                    if (sw != null && sw.vtpEngine.mode == com.mobiletracer.engine.l2.VtpMode.CLIENT) {
+                        return@arg CliActionResult(
+                            output = "VTP VLAN configuration not allowed when device is in CLIENT mode.",
+                            isError = true
+                        )
+                    }
                     val vid = VlanId(ctx.getInt("vlanId"))
+                    val isNew = !ctx.device.vlans.containsKey(vid)
                     ctx.device.getOrCreateVlan(vid)
+                    if (isNew) sw?.notifyVlanDatabaseChanged()
                     CliActionResult(newMode = CliMode.VlanConfigMode(vid))
                 },
                 negateExecutor = { ctx ->
+                    val sw = ctx.device as? SwitchDevice
+                    if (sw != null && sw.vtpEngine.mode == com.mobiletracer.engine.l2.VtpMode.CLIENT) {
+                        return@arg CliActionResult(
+                            output = "VTP VLAN configuration not allowed when device is in CLIENT mode.",
+                            isError = true
+                        )
+                    }
                     val vid = VlanId(ctx.getInt("vlanId"))
                     if (vid == VlanId.DEFAULT) {
                         CliActionResult(output = "Default VLAN 1 may not be deleted.", isError = true)
                     } else {
-                        ctx.device.deleteVlan(vid)
+                        if (ctx.device.deleteVlan(vid)) {
+                            sw?.notifyVlanDatabaseChanged()
+                        }
                         CliActionResult()
                     }
                 }
             )
         }
+
+        IosPhase4Commands.addGlobalConfigCommands(this)
 
         keyword(name = "line", help = "Configure a terminal line") {
             keyword(name = "console", help = "Primary terminal line") {
@@ -762,11 +783,20 @@ object IosCommandRegistry {
                 matcher = CliMatcher.InterfaceArg("iface", allowSubinterface = true),
                 executor = { ctx ->
                     val name = ctx.getInterface("iface")
-                    if (name.slotPort.contains('.')) {
-                        ctx.device.getOrCreateSubinterface(name)
-                        CliActionResult(newMode = CliMode.SubinterfaceConfig(name))
-                    } else {
-                        CliActionResult(newMode = CliMode.InterfaceConfig(name))
+                    when {
+                        name.type == com.mobiletracer.engine.model.InterfaceType.VLAN -> {
+                            val l3 = ctx.device as? com.mobiletracer.engine.device.MultilayerSwitchDevice
+                                ?: return@arg CliActionResult("% SVI requires a Layer 3 switch.", isError = true)
+                            val vid = name.slotPort.toIntOrNull()?.let { VlanId(it) }
+                                ?: return@arg CliActionResult("% Invalid VLAN interface.", isError = true)
+                            l3.getOrCreateSvi(vid)
+                            CliActionResult(newMode = CliMode.InterfaceConfig(name))
+                        }
+                        name.slotPort.contains('.') -> {
+                            ctx.device.getOrCreateSubinterface(name)
+                            CliActionResult(newMode = CliMode.SubinterfaceConfig(name))
+                        }
+                        else -> CliActionResult(newMode = CliMode.InterfaceConfig(name))
                     }
                 }
             )
@@ -808,13 +838,15 @@ object IosCommandRegistry {
                         messages.add("%LINK-5-CHANGED: Interface ${iface.name.canonical}, changed state to administratively down")
                     }
                 }
+                (ctx.device as? com.mobiletracer.engine.device.MultilayerSwitchDevice)?.refreshAllSviStates()
                 CliActionResult(output = messages.joinToString("\n"))
             },
             negateExecutor = { ctx ->
                 val messages = mutableListOf<String>()
                 forEachTargetInterface(ctx) { iface ->
-                    if (iface.adminState != AdminState.UP) {
+                    if (iface.adminState != AdminState.UP || iface.isErrDisabled) {
                         ctx.device.noShutdownInterface(iface.name)
+                        (ctx.device as? com.mobiletracer.engine.device.MultilayerSwitchDevice)?.refreshAllSviStates()
                         val stateStr = if (iface.isUpUp) "up" else "down"
                         messages.add("%LINK-3-UPDOWN: Interface ${iface.name.canonical}, changed state to $stateStr")
                     }
@@ -933,6 +965,8 @@ object IosCommandRegistry {
                     negatable = true,
                     negateExecutor = { ctx ->
                         forEachTargetInterface(ctx) { it.accessVlan = VlanId.DEFAULT }
+                        (ctx.device as? SwitchDevice)?.syncSpanningTree()
+                        (ctx.device as? com.mobiletracer.engine.device.MultilayerSwitchDevice)?.refreshAllSviStates()
                         CliActionResult()
                     }
                 ) {
@@ -943,6 +977,9 @@ object IosCommandRegistry {
                             val created = !ctx.device.vlans.containsKey(vid)
                             ctx.device.getOrCreateVlan(vid)
                             forEachTargetInterface(ctx) { it.accessVlan = vid }
+                            val sw = ctx.device as? SwitchDevice
+                            if (created) sw?.notifyVlanDatabaseChanged() else sw?.syncSpanningTree()
+                            (ctx.device as? com.mobiletracer.engine.device.MultilayerSwitchDevice)?.refreshAllSviStates()
                             val msg = if (created) {
                                 "% Access VLAN does not exist. Creating vlan ${vid.value}"
                             } else {
@@ -954,6 +991,8 @@ object IosCommandRegistry {
                 }
             }
         }
+
+        IosPhase4Commands.addInterfaceConfigCommands(this, ::forEachTargetInterface)
     }
 
     private fun buildVlanConfigTree(): CommandNode = CommandNode.root {
@@ -967,6 +1006,7 @@ object IosCommandRegistry {
                 val mode = ctx.session.mode as? CliMode.VlanConfigMode ?: return@keyword CliActionResult()
                 ctx.device.getOrCreateVlan(mode.vlanId).name =
                     "VLAN${mode.vlanId.value.toString().padStart(4, '0')}"
+                (ctx.device as? SwitchDevice)?.notifyVlanDatabaseChanged()
                 CliActionResult()
             }
         ) {
@@ -975,6 +1015,7 @@ object IosCommandRegistry {
                 executor = { ctx ->
                     val mode = ctx.session.mode as? CliMode.VlanConfigMode ?: return@arg CliActionResult()
                     ctx.device.getOrCreateVlan(mode.vlanId).name = ctx.getString("vlanName")
+                    (ctx.device as? SwitchDevice)?.notifyVlanDatabaseChanged()
                     CliActionResult()
                 }
             )
@@ -1220,19 +1261,27 @@ object IosCommandRegistry {
 
     private fun executeRouterPing(ctx: CliCommandContext): CliActionResult {
         val targetIp = ctx.getIpv4("targetIp")
-        val router = ctx.device as? RouterDevice
-            ?: return CliActionResult(output = "% Ping requires an L3 interface/router in this phase.", isError = true)
-        val sim = router.topology?.engine
+        val sim = ctx.device.topology?.engine
             ?: return CliActionResult(output = "% Device is not attached to a SimulationEngine.", isError = true)
 
         var summary: PingSummary? = null
-        router.startPing(
-            targetIp = targetIp,
-            count = 5,
-            timeoutMs = 1_000L,
-            intervalMs = 200L,
-            onSessionComplete = { summary = it }
-        )
+        when (val dev = ctx.device) {
+            is RouterDevice -> dev.startPing(
+                targetIp = targetIp,
+                count = 5,
+                timeoutMs = 1_000L,
+                intervalMs = 200L,
+                onSessionComplete = { summary = it }
+            )
+            is com.mobiletracer.engine.device.MultilayerSwitchDevice -> dev.startPing(
+                targetIp = targetIp,
+                count = 5,
+                timeoutMs = 1_000L,
+                intervalMs = 200L,
+                onSessionComplete = { summary = it }
+            )
+            else -> return CliActionResult(output = "% Ping requires an L3 router or multilayer switch.", isError = true)
+        }
         // Advance simulation synchronously in headless CLI mode until ping probes finish
         val maxEndTime = sim.currentTimeMs + 10_000L
         while (summary == null && sim.currentTimeMs < maxEndTime && sim.pendingEventCount > 0) {

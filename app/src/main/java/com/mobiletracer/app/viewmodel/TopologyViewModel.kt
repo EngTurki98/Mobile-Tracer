@@ -270,7 +270,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             val snappedY = snapCoordinate(worldY)
             val prefix = when (type) {
                 DeviceType.ROUTER -> "R"
-                DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> "SW"
+                DeviceType.SWITCH_L3 -> "MLS"
+                DeviceType.SWITCH_L2 -> "SW"
                 else -> "PC"
             }
             var idx = 1
@@ -280,7 +281,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             val id = DeviceId("$prefix$idx")
             val device: NetworkDevice = when (type) {
                 DeviceType.ROUTER -> RouterDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
-                DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
+                DeviceType.SWITCH_L2 -> SwitchDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
                 else -> PcDevice(id, hostname = id.value, macGenerator = macGenerator, canvasX = snappedX, canvasY = snappedY)
             }
             engine.topology.addDevice(device)

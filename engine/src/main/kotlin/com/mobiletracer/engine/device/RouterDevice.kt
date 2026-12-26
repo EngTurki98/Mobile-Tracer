@@ -12,10 +12,13 @@ import com.mobiletracer.engine.model.InterfaceName
 import com.mobiletracer.engine.model.Ipv4Address
 import com.mobiletracer.engine.model.MacAddressGenerator
 import com.mobiletracer.engine.packet.ArpPacket
+import com.mobiletracer.engine.packet.CdpPacket
+import com.mobiletracer.engine.packet.Dot1QTag
 import com.mobiletracer.engine.packet.EthernetFrame
 import com.mobiletracer.engine.packet.IcmpPacket
 import com.mobiletracer.engine.packet.IcmpType
 import com.mobiletracer.engine.packet.Ipv4Packet
+import com.mobiletracer.engine.packet.LldpPacket
 import com.mobiletracer.engine.packet.OsiLayer
 import com.mobiletracer.engine.physical.AdminState
 import com.mobiletracer.engine.physical.LinkSpeed
@@ -29,8 +32,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * Cisco 2911 ISR-style Layer 3 Router.
  *
  * Interfaces default to `administratively down` (`shutdown`) just like authentic Cisco routers.
- * Performs real RFC 826 ARP resolution, IPv4 connected-subnet forwarding, TTL decrement,
- * ICMP Time Exceeded generation, and ICMP Echo Request/Reply processing.
+ * Performs real RFC 826 ARP resolution, Router-on-a-Stick 802.1Q subinterface tagging/untagging,
+ * connected-subnet IPv4 forwarding, TTL decrement, ICMP Time Exceeded / Destination Unreachable,
+ * ICMP Echo Request/Reply, and CDP/LLDP neighbor discovery.
  */
 class RouterDevice(
     id: DeviceId,
@@ -55,7 +59,9 @@ class RouterDevice(
 
     val arpProcess: ArpProcess = ArpProcess(
         deviceId = id,
-        transmitFrame = { iface, frame, summary -> transmitFrame(iface, frame, summary) }
+        transmitFrame = { logicalIface, frame, summary ->
+            transmitViaLogicalOrPhysical(logicalIface, frame, summary)
+        }
     )
 
     init {
@@ -68,9 +74,56 @@ class RouterDevice(
                     maxSpeed = LinkSpeed.MBPS_1000,
                     mediaRole = MediaRole.MDI,
                     initialAdminState = AdminState.ADMIN_DOWN,
-                    autoMdixEnabled = true
+                    autoMdixEnabled = true,
+                    isSwitchport = false
                 )
             )
+        }
+    }
+
+    /**
+     * Transmits an [EthernetFrame] out either a physical interface or an 802.1Q subinterface
+     * (attaching the `Dot1QTag` automatically unless marked `native`, then sending out its parent physical port).
+     */
+    private fun transmitViaLogicalOrPhysical(
+        logicalIface: InterfaceName,
+        frame: EthernetFrame,
+        summary: String
+    ): Boolean {
+        val iface = _interfaces[logicalIface] ?: return false
+        if (!logicalIface.slotPort.contains('.')) {
+            return transmitFrame(logicalIface, frame, summary)
+        }
+        if (!iface.isUpUp) return false
+        val parentName = parentInterfaceNameOf(logicalIface) ?: return false
+        val dot1qVlan = iface.dot1qEncapsulationVlan ?: return false
+        val taggedFrame = if (iface.isDot1qNative) {
+            frame.copy(dot1qTag = null)
+        } else {
+            frame.copy(dot1qTag = Dot1QTag(vlanId = dot1qVlan))
+        }
+        return transmitFrame(parentName, taggedFrame, "$summary [dot1Q ${dot1qVlan.value}]")
+    }
+
+    private fun parentInterfaceNameOf(subinterface: InterfaceName): InterfaceName? {
+        if (!subinterface.slotPort.contains('.')) return null
+        return InterfaceName(subinterface.type, subinterface.slotPort.substringBefore('.'))
+    }
+
+    override fun onInterfaceLinkStateChanged(interfaceName: InterfaceName, isNowUp: Boolean) {
+        // Propagate parent physical interface up/down state to all child 802.1Q subinterfaces
+        val parent = _interfaces[interfaceName] ?: return
+        val prefix = "${interfaceName.slotPort}."
+        for (sub in _interfaces.values) {
+            if (sub.name.type == interfaceName.type && sub.name.slotPort.startsWith(prefix)) {
+                sub.lineStatus = parent.lineStatus
+                sub.protocolStatus = parent.protocolStatus
+            }
+        }
+        if (isNowUp) {
+            sendDiscoveryOnInterface(interfaceName)
+        } else {
+            neighborDiscovery.removeInterface(interfaceName)
         }
     }
 
@@ -118,7 +171,6 @@ class RouterDevice(
         if (!poweredOn || session.isFinished) return
         session.sentCount++
 
-        // Local interface match
         val localMatch = _interfaces.values.firstOrNull { it.isUpUp && it.ipAddress?.address == session.targetIp }
         if (localMatch != null) {
             session.recordProbeResult(
@@ -182,31 +234,56 @@ class RouterDevice(
         frame: EthernetFrame,
         engine: SimulationEngine
     ) {
-        val iface = _interfaces[ingressInterface] ?: return
-        if (!poweredOn || !iface.isUpUp) {
-            iface.counters.rxDrops++
+        val physIface = _interfaces[ingressInterface] ?: return
+        if (!poweredOn || !physIface.isUpUp) {
+            physIface.counters.rxDrops++
             return
         }
         if (!frame.fcsValid) {
-            iface.counters.crcErrors++
-            iface.counters.rxDrops++
+            physIface.counters.crcErrors++
+            physIface.counters.rxDrops++
             return
         }
-        val accepted = frame.dstMac == iface.macAddress || frame.dstMac.isBroadcast || frame.dstMac.isMulticast
+
+        // CDP / LLDP neighbor discovery on physical link
+        when (val p = frame.payload) {
+            is CdpPacket -> {
+                neighborDiscovery.recordCdp(ingressInterface, p, engine.currentTimeMs)
+                return
+            }
+            is LldpPacket -> {
+                neighborDiscovery.recordLldp(ingressInterface, p, engine.currentTimeMs)
+                return
+            }
+            else -> Unit
+        }
+
+        val accepted = frame.dstMac == physIface.macAddress || frame.dstMac.isBroadcast || frame.dstMac.isMulticast
         if (!accepted) {
-            iface.counters.rxDrops++
+            physIface.counters.rxDrops++
             return
         }
-        iface.counters.rxFrames++
-        iface.counters.rxBytes += frame.wireSizeBytes
+
+        physIface.counters.rxFrames++
+        physIface.counters.rxBytes += frame.wireSizeBytes
+
+        // Resolve logical ingress interface (physical or matching 802.1Q subinterface for Router-on-a-Stick)
+        val logicalIface = resolveIngressLogicalInterface(physIface, frame) ?: run {
+            physIface.counters.rxDrops++
+            return
+        }
+        if (!logicalIface.isUpUp) {
+            logicalIface.counters.rxDrops++
+            return
+        }
 
         engine.recordTrace(
             deviceId = id,
-            interfaceName = ingressInterface,
-            linkId = iface.connectedLinkId,
+            interfaceName = logicalIface.name,
+            linkId = physIface.connectedLinkId,
             action = PacketTraceAction.RECEIVED,
             layer = OsiLayer.LAYER_2_DATA_LINK,
-            summary = "Router received ${frame.protocolTag} on ${ingressInterface.shortName}",
+            summary = "Router received ${frame.protocolTag} on ${logicalIface.name.shortName}",
             frame = frame
         )
 
@@ -214,15 +291,33 @@ class RouterDevice(
             is ArpPacket -> {
                 arpProcess.handleIncomingArp(
                     engine = engine,
-                    ingressInterface = ingressInterface,
-                    localIp = iface.ipAddress?.address,
-                    localMac = iface.macAddress,
+                    ingressInterface = logicalIface.name,
+                    localIp = logicalIface.ipAddress?.address,
+                    localMac = logicalIface.macAddress,
                     arp = payload
                 )
             }
-            is Ipv4Packet -> handleIpv4(engine, iface, frame, payload)
+            is Ipv4Packet -> handleIpv4(engine, logicalIface, frame, payload)
             else -> Unit
         }
+    }
+
+    private fun resolveIngressLogicalInterface(
+        physIface: NetworkInterface,
+        frame: EthernetFrame
+    ): NetworkInterface? {
+        val prefix = "${physIface.name.slotPort}."
+        val subinterfaces = _interfaces.values.filter {
+            it.name.type == physIface.name.type && it.name.slotPort.startsWith(prefix)
+        }
+        val tag = frame.dot1qTag
+        if (tag != null) {
+            return subinterfaces.firstOrNull {
+                it.dot1qEncapsulationVlan == tag.vlanId && !it.isDot1qNative
+            }
+        }
+        // Untagged frame: prefer a `native` subinterface if configured, otherwise the physical interface
+        return subinterfaces.firstOrNull { it.isDot1qNative } ?: physIface
     }
 
     private fun handleIpv4(
@@ -231,7 +326,6 @@ class RouterDevice(
         frame: EthernetFrame,
         packet: Ipv4Packet
     ) {
-        // Check if destination IP belongs to any local up/up interface
         val localIface = _interfaces.values.firstOrNull {
             it.isUpUp && it.ipAddress?.address == packet.dstIp
         }
@@ -264,7 +358,6 @@ class RouterDevice(
             return
         }
 
-        // Decrement TTL and send ICMP Time Exceeded if TTL expires
         val decremented = packet.decrementTtl()
         if (decremented.ttl <= 0) {
             engine.recordTrace(
@@ -292,7 +385,6 @@ class RouterDevice(
             return
         }
 
-        // Connected-subnet forwarding lookup
         val egress = findConnectedInterface(decremented.dstIp)
         if (egress == null || egress.ipAddress == null) {
             engine.recordTrace(
@@ -398,5 +490,6 @@ class RouterDevice(
     override fun onPowerOff() {
         arpProcess.clearDynamic()
         activePings.clear()
+        neighborDiscovery.clear()
     }
 }

@@ -61,6 +61,11 @@ value class MacAddress(val rawValue: Long) : Comparable<MacAddress> {
 
         val ZERO: MacAddress = MacAddress(0x0000_0000_0000L)
         val BROADCAST: MacAddress = MacAddress(0xFFFF_FFFF_FFFFL)
+        val STP_MULTICAST: MacAddress = MacAddress(0x0180_C200_0000L)
+        val PVST_MULTICAST: MacAddress = MacAddress(0x0100_0CCC_CCCDL)
+        val CISCO_CONTROL_MULTICAST: MacAddress = MacAddress(0x0100_0CCC_CCCCL)
+        val LACP_MULTICAST: MacAddress = MacAddress(0x0180_C200_0002L)
+        val LLDP_MULTICAST: MacAddress = MacAddress(0x0180_C200_000EL)
 
         /**
          * Parses a MAC address in Cisco (`aabb.ccdd.eeff`), colon (`aa:bb:cc:dd:ee:ff`),

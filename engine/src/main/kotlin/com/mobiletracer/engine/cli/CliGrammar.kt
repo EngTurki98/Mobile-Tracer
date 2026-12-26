@@ -256,6 +256,10 @@ internal object InterfaceArgMatcher {
         allowSubinterface: Boolean
     ): Boolean {
         if (device.getInterface(candidate) != null) return true
+        if (allowSubinterface && candidate.type == InterfaceType.VLAN && device is com.mobiletracer.engine.device.MultilayerSwitchDevice) {
+            val vid = candidate.slotPort.toIntOrNull()
+            return vid != null && vid in 1..4094
+        }
         if (allowSubinterface && candidate.slotPort.contains('.')) {
             val parentSlot = candidate.slotPort.substringBefore('.')
             val parentName = InterfaceName(candidate.type, parentSlot)

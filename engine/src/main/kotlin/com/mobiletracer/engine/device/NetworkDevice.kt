@@ -61,8 +61,12 @@ abstract class NetworkDevice(
         val iface = requireNotNull(_interfaces[interfaceName]) {
             "Interface ${interfaceName.canonical} not found on ${id.value}"
         }
-        if (iface.adminState == state) return
+        val wasErrDisabled = iface.errDisableReason != null
+        if (iface.adminState == state && !wasErrDisabled) return
         iface.adminState = state
+        if (state == AdminState.UP && wasErrDisabled) {
+            iface.errDisableReason = null
+        }
         topology?.renegotiateLinksForInterface(id, interfaceName)
     }
 

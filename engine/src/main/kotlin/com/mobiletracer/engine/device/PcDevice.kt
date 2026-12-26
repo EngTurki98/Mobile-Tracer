@@ -355,6 +355,16 @@ class PcDevice(
             return
         }
 
+        // Real host Ethernet NICs hardware-drop L2 bridge/link-control multicast frames (STP/CDP/DTP/VTP/LACP/LLDP)
+        val isL2BridgeControl = frame.dstMac == com.mobiletracer.engine.model.MacAddress.STP_MULTICAST ||
+            frame.dstMac == com.mobiletracer.engine.model.MacAddress.PVST_MULTICAST ||
+            frame.dstMac == com.mobiletracer.engine.model.MacAddress.CISCO_CONTROL_MULTICAST ||
+            frame.dstMac == com.mobiletracer.engine.model.MacAddress.LACP_MULTICAST ||
+            frame.dstMac == com.mobiletracer.engine.model.MacAddress.LLDP_MULTICAST
+        if (isL2BridgeControl) {
+            return
+        }
+
         // Layer 2 destination MAC filter
         val acceptedAtL2 = frame.dstMac == iface.macAddress ||
             frame.dstMac.isBroadcast ||

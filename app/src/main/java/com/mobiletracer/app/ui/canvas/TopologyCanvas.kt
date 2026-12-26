@@ -419,7 +419,8 @@ private fun DrawScope.drawDeviceNode(
 
     when (device.deviceType) {
         DeviceType.ROUTER -> drawRouterIcon(center, radius, alpha)
-        DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> drawSwitchIcon(center, radius, alpha)
+        DeviceType.SWITCH_L3 -> drawMultilayerSwitchIcon(center, radius, alpha)
+        DeviceType.SWITCH_L2 -> drawSwitchIcon(center, radius, alpha)
         else -> drawPcIcon(center, radius, alpha, device.poweredOn)
     }
 
@@ -518,6 +519,31 @@ private fun DrawScope.drawSwitchIcon(center: Offset, r: Float, alpha: Float) {
     // Bottom left-pointing arrow
     drawLine(arrowColor, Offset(center.x + span, yBot), Offset(center.x - span, yBot), strokeWidth = sw, cap = StrokeCap.Round)
     drawLine(arrowColor, Offset(center.x - span, yBot), Offset(center.x - span + r * 0.18f, yBot + r * 0.13f), strokeWidth = sw, cap = StrokeCap.Round)
+}
+
+private fun DrawScope.drawMultilayerSwitchIcon(center: Offset, r: Float, alpha: Float) {
+    // Cisco Catalyst 3650 Layer 3 Switch: indigo square chassis with central routing sunburst
+    val side = r * 1.9f
+    val topLeft = Offset(center.x - side / 2f, center.y - side / 2f)
+    drawRoundRect(
+        color = Color(0xFF4F46E5).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(side, side),
+        cornerRadius = CornerRadius(r * 0.22f, r * 0.22f)
+    )
+    drawRoundRect(
+        color = Color(0xFFA5B4FC).copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(side, side),
+        cornerRadius = CornerRadius(r * 0.22f, r * 0.22f),
+        style = Stroke(width = r * 0.08f)
+    )
+    val c = Color.White.copy(alpha = alpha)
+    val sw = (r * 0.09f).coerceAtLeast(2f)
+    drawCircle(color = c, radius = r * 0.34f, center = center, style = Stroke(width = sw))
+    val arm = r * 0.65f
+    drawLine(c, Offset(center.x - arm, center.y), Offset(center.x + arm, center.y), strokeWidth = sw, cap = StrokeCap.Round)
+    drawLine(c, Offset(center.x, center.y - arm), Offset(center.x, center.y + arm), strokeWidth = sw, cap = StrokeCap.Round)
 }
 
 private fun DrawScope.drawPcIcon(center: Offset, r: Float, alpha: Float, poweredOn: Boolean) {

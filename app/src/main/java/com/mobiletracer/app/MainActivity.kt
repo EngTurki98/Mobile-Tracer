@@ -406,7 +406,10 @@ private fun BottomPaletteDock(
                     DockAddButton("Router", Icons.Default.Router) { onAddDevice(DeviceType.ROUTER) }
                 }
                 item {
-                    DockAddButton("Switch", Icons.Default.Hub) { onAddDevice(DeviceType.SWITCH_L2) }
+                    DockAddButton("L2 SW", Icons.Default.Hub) { onAddDevice(DeviceType.SWITCH_L2) }
+                }
+                item {
+                    DockAddButton("L3 SW", Icons.Default.Hub) { onAddDevice(DeviceType.SWITCH_L3) }
                 }
                 item {
                     DockAddButton("PC", Icons.Default.Computer) { onAddDevice(DeviceType.PC) }

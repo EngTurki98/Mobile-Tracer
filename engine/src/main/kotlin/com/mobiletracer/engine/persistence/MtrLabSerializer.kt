@@ -194,7 +194,14 @@ object MtrLabSerializer {
                     canvasX = snap.canvasX,
                     canvasY = snap.canvasY
                 )
-                DeviceType.SWITCH_L2, DeviceType.SWITCH_L3 -> SwitchDevice(
+                DeviceType.SWITCH_L2 -> SwitchDevice(
+                    id = deviceId,
+                    hostname = snap.hostname,
+                    macGenerator = macGenerator,
+                    canvasX = snap.canvasX,
+                    canvasY = snap.canvasY
+                )
+                DeviceType.SWITCH_L3 -> com.mobiletracer.engine.device.MultilayerSwitchDevice(
                     id = deviceId,
                     hostname = snap.hostname,
                     macGenerator = macGenerator,

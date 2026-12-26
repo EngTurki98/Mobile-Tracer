@@ -29,7 +29,14 @@ enum class EtherType(val code: Int, val displayName: String) {
     IPV4(0x0800, "IPv4 (0x0800)"),
     ARP(0x0806, "ARP (0x0806)"),
     DOT1Q(0x8100, "802.1Q (0x8100)"),
-    IPV6(0x86DD, "IPv6 (0x86DD)");
+    IPV6(0x86DD, "IPv6 (0x86DD)"),
+    LACP(0x8809, "Slow Protocols / LACP (0x8809)"),
+    LLDP(0x88CC, "LLDP (0x88CC)"),
+    STP_BPDU(0x0026, "IEEE 802.1D STP BPDU"),
+    CISCO_CDP(0x2000, "Cisco CDP (0x2000)"),
+    CISCO_VTP(0x2003, "Cisco VTP (0x2003)"),
+    CISCO_DTP(0x2004, "Cisco DTP (0x2004)"),
+    CISCO_PAGP(0x0104, "Cisco PAgP (0x0104)");
 }
 
 @Serializable
@@ -249,7 +256,237 @@ data class Ipv4Packet(
 }
 
 /**
- * Raw Layer 2 payload (used for custom or future L2 control frames such as STP/CDP/LLDP).
+ * IEEE 802.1D / 802.1w / 802.1s Spanning Tree Configuration / RSTP / MST BPDU.
+ */
+@Serializable
+data class BpduPacket(
+    val protocolVersion: Int, // 0 = STP/PVST+, 2 = RSTP/Rapid-PVST+, 3 = MST
+    val vlanId: VlanId = VlanId.DEFAULT,
+    val mstInstance: Int = 0,
+    val rootBridgePriority: Int,
+    val rootBridgeMac: MacAddress,
+    val rootPathCost: Int,
+    val senderBridgePriority: Int,
+    val senderBridgeMac: MacAddress,
+    val senderPortNumber: Int,
+    val proposal: Boolean = false,
+    val agreement: Boolean = false,
+    val topologyChange: Boolean = false,
+    val messageAgeSec: Int = 0,
+    val maxAgeSec: Int = 20,
+    val helloTimeSec: Int = 2,
+    val forwardDelaySec: Int = 15
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.STP_BPDU
+    override val sizeBytes: Int get() = if (protocolVersion >= 2) 39 else 35
+    override val protocolTag: String
+        get() = when (protocolVersion) {
+            2 -> "RSTP"
+            3 -> "MSTP"
+            else -> "STP"
+        }
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = protocolTag,
+            summary = "BPDU VLAN ${vlanId.value} Root=$rootBridgePriority:${rootBridgeMac.toCiscoString()} Cost=$rootPathCost",
+            fields = mapOf(
+                "Protocol Version" to protocolVersion.toString(),
+                "VLAN / Instance" to "VLAN ${vlanId.value} (MST $mstInstance)",
+                "Root Bridge ID" to "$rootBridgePriority.${rootBridgeMac.toCiscoString()}",
+                "Root Path Cost" to rootPathCost.toString(),
+                "Sender Bridge ID" to "$senderBridgePriority.${senderBridgeMac.toCiscoString()}",
+                "Sender Port" to senderPortNumber.toString(),
+                "Flags" to "P=$proposal A=$agreement TC=$topologyChange"
+            )
+        )
+    )
+}
+
+/**
+ * Cisco Dynamic Trunking Protocol (DTP) advertisement frame.
+ */
+@Serializable
+data class DtpPacket(
+    val domainName: String,
+    val adminMode: String, // "ACCESS", "TRUNK", "DYNAMIC_AUTO", "DYNAMIC_DESIRABLE"
+    val operationalTrunk: Boolean
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.CISCO_DTP
+    override val sizeBytes: Int get() = 40
+    override val protocolTag: String get() = "DTP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = "DTP",
+            summary = "DTP mode=$adminMode trunk=$operationalTrunk domain='$domainName'",
+            fields = mapOf(
+                "Domain" to domainName,
+                "Admin Mode" to adminMode,
+                "Operational Trunk" to operationalTrunk.toString()
+            )
+        )
+    )
+}
+
+/**
+ * Cisco VLAN Trunking Protocol (VTP v1/v2/v3) advertisement frame.
+ */
+@Serializable
+data class VtpPacket(
+    val version: Int,
+    val domainName: String,
+    val revisionNumber: Int,
+    val passwordHash: String?,
+    val vlans: Map<Int, String> // vlanId -> vlanName
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.CISCO_VTP
+    override val sizeBytes: Int get() = 77 + vlans.size * 16
+    override val protocolTag: String get() = "VTP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = "VTP",
+            summary = "VTP v$version domain='$domainName' rev=$revisionNumber (${vlans.size} VLANs)",
+            fields = mapOf(
+                "Version" to version.toString(),
+                "Domain" to domainName,
+                "Revision" to revisionNumber.toString(),
+                "VLAN Count" to vlans.size.toString()
+            )
+        )
+    )
+}
+
+/**
+ * IEEE 802.3ad Link Aggregation Control Protocol (LACP) PDU.
+ */
+@Serializable
+data class LacpPacket(
+    val systemPriority: Int,
+    val systemMac: MacAddress,
+    val actorKey: Int,
+    val actorPortNumber: Int,
+    val activeMode: Boolean
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.LACP
+    override val sizeBytes: Int get() = 110
+    override val protocolTag: String get() = "LACP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = "LACP",
+            summary = "LACP ${if (activeMode) "ACTIVE" else "PASSIVE"} key=$actorKey sys=${systemMac.toCiscoString()}",
+            fields = mapOf(
+                "System ID" to "$systemPriority.${systemMac.toCiscoString()}",
+                "Actor Key" to actorKey.toString(),
+                "Actor Port" to actorPortNumber.toString(),
+                "Mode" to if (activeMode) "Active" else "Passive"
+            )
+        )
+    )
+}
+
+/**
+ * Cisco Port Aggregation Protocol (PAgP) PDU.
+ */
+@Serializable
+data class PagpPacket(
+    val deviceMac: MacAddress,
+    val groupKey: Int,
+    val desirableMode: Boolean
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.CISCO_PAGP
+    override val sizeBytes: Int get() = 60
+    override val protocolTag: String get() = "PAgP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = "PAgP",
+            summary = "PAgP ${if (desirableMode) "DESIRABLE" else "AUTO"} group=$groupKey",
+            fields = mapOf(
+                "Device MAC" to deviceMac.toCiscoString(),
+                "Group Key" to groupKey.toString(),
+                "Mode" to if (desirableMode) "Desirable" else "Auto"
+            )
+        )
+    )
+}
+
+/**
+ * Cisco Discovery Protocol (CDP v2) frame.
+ */
+@Serializable
+data class CdpPacket(
+    val deviceHostname: String,
+    val localPortName: String,
+    val platform: String,
+    val capabilities: String,
+    val managementIp: Ipv4Address? = null,
+    val nativeVlan: Int = 1,
+    val holdTimeSec: Int = 180
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.CISCO_CDP
+    override val sizeBytes: Int get() = 128
+    override val protocolTag: String get() = "CDP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = "CDP",
+            summary = "CDP $deviceHostname ($localPortName) $platform",
+            fields = buildMap {
+                put("Device ID", deviceHostname)
+                put("Port ID", localPortName)
+                put("Platform", platform)
+                put("Capabilities", capabilities)
+                if (managementIp != null) put("Management IP", managementIp.toDottedDecimal())
+                put("Native VLAN", nativeVlan.toString())
+                put("Holdtime", "${holdTimeSec}s")
+            }
+        )
+    )
+}
+
+/**
+ * IEEE 802.1AB Link Layer Discovery Protocol (LLDP) frame.
+ */
+@Serializable
+data class LldpPacket(
+    val systemName: String,
+    val chassisMac: MacAddress,
+    val portId: String,
+    val systemDescription: String,
+    val capabilities: String,
+    val ttlSec: Int = 120
+) : L2Payload {
+    override val etherType: EtherType get() = EtherType.LLDP
+    override val sizeBytes: Int get() = 112
+    override val protocolTag: String get() = "LLDP"
+
+    override fun toOsiDetails(): List<OsiLayerDetail> = listOf(
+        OsiLayerDetail(
+            layer = OsiLayer.LAYER_2_DATA_LINK,
+            protocol = "LLDP",
+            summary = "LLDP $systemName ($portId)",
+            fields = mapOf(
+                "System Name" to systemName,
+                "Chassis ID" to chassisMac.toCiscoString(),
+                "Port ID" to portId,
+                "Capabilities" to capabilities,
+                "TTL" to "${ttlSec}s"
+            )
+        )
+    )
+}
+
+/**
+ * Raw Layer 2 payload (used for custom or future L2 control frames).
  */
 @Serializable
 data class RawL2Payload(

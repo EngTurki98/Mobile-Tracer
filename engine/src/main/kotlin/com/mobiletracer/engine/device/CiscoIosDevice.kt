@@ -110,6 +110,12 @@ abstract class CiscoIosDevice(
 
     val localUsers: MutableMap<String, LocalUser> = linkedMapOf()
 
+    val neighborDiscovery: com.mobiletracer.engine.l2.NeighborDiscoveryTable =
+        com.mobiletracer.engine.l2.NeighborDiscoveryTable()
+
+    val errDisableRecoveryCauses: MutableSet<com.mobiletracer.engine.physical.ErrDisableReason> = linkedSetOf()
+    var errDisableRecoveryIntervalMs: Long = 300_000L
+
     /**
      * Saved NVRAM startup-config text (`null` means `startup-config is not present`).
      */
@@ -119,6 +125,84 @@ abstract class CiscoIosDevice(
      * Primary console CLI session for this device.
      */
     val cli: IosCliSession by lazy { IosCliSession(this) }
+
+    fun triggerErrDisable(interfaceName: InterfaceName, reason: com.mobiletracer.engine.physical.ErrDisableReason) {
+        val iface = _interfaces[interfaceName] ?: return
+        if (iface.errDisableReason == reason) return
+        iface.errDisableReason = reason
+        topology?.renegotiateLinksForInterface(id, interfaceName)
+        if (reason in errDisableRecoveryCauses) {
+            val sim = engine ?: return
+            sim.scheduleTimer(
+                deviceId = id,
+                timerKey = "errdisable-recover-${interfaceName.shortName}",
+                delayMs = errDisableRecoveryIntervalMs
+            ) {
+                if (iface.errDisableReason == reason) {
+                    iface.errDisableReason = null
+                    topology?.renegotiateLinksForInterface(id, interfaceName)
+                }
+            }
+        }
+    }
+
+    fun recoverErrDisableOnAdminBounce(interfaceName: InterfaceName) {
+        val iface = _interfaces[interfaceName] ?: return
+        if (iface.errDisableReason != null) {
+            iface.errDisableReason = null
+            topology?.renegotiateLinksForInterface(id, interfaceName)
+        }
+    }
+
+    fun sendDiscoveryOnInterface(interfaceName: InterfaceName) {
+        val iface = _interfaces[interfaceName] ?: return
+        if (!poweredOn || !iface.isUpUp) return
+        val capabilities = when (deviceType) {
+            DeviceType.ROUTER -> "R"
+            DeviceType.SWITCH_L3 -> "R S I"
+            else -> "S I"
+        }
+        if (neighborDiscovery.cdpEnabled) {
+            val cdpFrame = com.mobiletracer.engine.packet.EthernetFrame(
+                srcMac = iface.macAddress,
+                dstMac = com.mobiletracer.engine.model.MacAddress.CISCO_CONTROL_MULTICAST,
+                payload = com.mobiletracer.engine.packet.CdpPacket(
+                    deviceHostname = hostname,
+                    localPortName = iface.name.shortName,
+                    platform = deviceType.modelNumber,
+                    capabilities = capabilities,
+                    managementIp = iface.ipAddress?.address ?: firstManagementIp(),
+                    nativeVlan = iface.trunkNativeVlan.value
+                )
+            )
+            transmitFrame(interfaceName, cdpFrame, "CDP advertisement out ${interfaceName.shortName}")
+        }
+        if (neighborDiscovery.lldpEnabled) {
+            val lldpFrame = com.mobiletracer.engine.packet.EthernetFrame(
+                srcMac = iface.macAddress,
+                dstMac = com.mobiletracer.engine.model.MacAddress.LLDP_MULTICAST,
+                payload = com.mobiletracer.engine.packet.LldpPacket(
+                    systemName = hostname,
+                    chassisMac = iface.macAddress,
+                    portId = iface.name.shortName,
+                    systemDescription = "Cisco IOS ${deviceType.modelNumber}",
+                    capabilities = capabilities
+                )
+            )
+            transmitFrame(interfaceName, lldpFrame, "LLDP advertisement out ${interfaceName.shortName}")
+        }
+    }
+
+    fun sendDiscoveryOnAllUpInterfaces() {
+        for (iface in _interfaces.values) {
+            if (iface.isUpUp && iface.connectedLinkId != null) {
+                sendDiscoveryOnInterface(iface.name)
+            }
+        }
+    }
+
+    private fun firstManagementIp(): Ipv4Address? =
+        _interfaces.values.firstOrNull { it.ipAddress != null }?.ipAddress?.address
 
     fun getOrCreateLine(type: LineType, start: Int, end: Int): LineConfig {
         val key = LineKey(type, start, end)
@@ -233,6 +317,18 @@ abstract class CiscoIosDevice(
                 }
             }
         }
+        if (!neighborDiscovery.cdpEnabled) {
+            appendLine("no cdp run")
+        }
+        if (neighborDiscovery.lldpEnabled) {
+            appendLine("lldp run")
+        }
+        for (cause in errDisableRecoveryCauses) {
+            appendLine("errdisable recovery cause ${cause.cliLabel}")
+        }
+        if (errDisableRecoveryIntervalMs != 300_000L) {
+            appendLine("errdisable recovery interval ${errDisableRecoveryIntervalMs / 1000L}")
+        }
         appendDeviceSpecificGlobalConfig(this)
         // Interfaces
         for (iface in _interfaces.values.sortedBy { it.name }) {
@@ -241,14 +337,46 @@ abstract class CiscoIosDevice(
             if (iface.description.isNotEmpty()) {
                 appendLine(" description ${iface.description}")
             }
+            if (iface.dot1qEncapsulationVlan != null) {
+                val nativeSuffix = if (iface.isDot1qNative) " native" else ""
+                appendLine(" encapsulation dot1Q ${iface.dot1qEncapsulationVlan!!.value}$nativeSuffix")
+            }
+            if ((deviceType == DeviceType.SWITCH_L2 || deviceType == DeviceType.SWITCH_L3) &&
+                iface.name.type != com.mobiletracer.engine.model.InterfaceType.VLAN
+            ) {
+                if (!iface.isSwitchport) {
+                    appendLine(" no switchport")
+                } else {
+                    when (iface.switchportMode) {
+                        com.mobiletracer.engine.physical.SwitchportMode.ACCESS -> appendLine(" switchport mode access")
+                        com.mobiletracer.engine.physical.SwitchportMode.TRUNK -> appendLine(" switchport mode trunk")
+                        com.mobiletracer.engine.physical.SwitchportMode.DYNAMIC_DESIRABLE -> appendLine(" switchport mode dynamic desirable")
+                        com.mobiletracer.engine.physical.SwitchportMode.DYNAMIC_AUTO -> Unit
+                    }
+                    if (iface.accessVlan != VlanId.DEFAULT) {
+                        appendLine(" switchport access vlan ${iface.accessVlan.value}")
+                    }
+                    if (iface.voiceVlan != null) {
+                        appendLine(" switchport voice vlan ${iface.voiceVlan!!.value}")
+                    }
+                    if (iface.trunkNativeVlan != VlanId.DEFAULT) {
+                        appendLine(" switchport trunk native vlan ${iface.trunkNativeVlan.value}")
+                    }
+                    if (iface.allowedTrunkVlans != null) {
+                        val listStr = com.mobiletracer.engine.l2.VlanListParser.formatCompact(iface.allowedTrunkVlans)
+                        appendLine(" switchport trunk allowed vlan $listStr")
+                    }
+                    if (iface.dtpNonegotiate) {
+                        appendLine(" switchport nonegotiate")
+                    }
+                }
+            }
             if (iface.ipAddress != null) {
                 appendLine(" ip address ${iface.ipAddress!!.address} ${iface.ipAddress!!.mask}")
-            } else if (deviceType == DeviceType.ROUTER) {
+            } else if (deviceType == DeviceType.ROUTER && !iface.name.slotPort.contains('.')) {
                 appendLine(" no ip address")
             }
-            if (deviceType == DeviceType.SWITCH_L2 && iface.accessVlan != VlanId.DEFAULT) {
-                appendLine(" switchport access vlan ${iface.accessVlan.value}")
-            }
+            appendDeviceSpecificInterfaceConfig(this, iface)
             if (iface.configuredSpeed != LinkSpeed.AUTO) {
                 appendLine(" speed ${iface.configuredSpeed.label}")
             }
@@ -260,7 +388,9 @@ abstract class CiscoIosDevice(
             }
             if (iface.adminState == AdminState.ADMIN_DOWN) {
                 appendLine(" shutdown")
-            } else if (defaultInterfaceAdminState == AdminState.ADMIN_DOWN) {
+            } else if (defaultInterfaceAdminState == AdminState.ADMIN_DOWN ||
+                iface.name.type == com.mobiletracer.engine.model.InterfaceType.VLAN
+            ) {
                 appendLine(" no shutdown")
             }
         }
@@ -295,6 +425,8 @@ abstract class CiscoIosDevice(
     }
 
     protected open fun appendDeviceSpecificGlobalConfig(builder: StringBuilder) {}
+
+    protected open fun appendDeviceSpecificInterfaceConfig(builder: StringBuilder, iface: NetworkInterface) {}
 
     fun saveRunningToStartup(): String {
         startupConfig = generateRunningConfig()

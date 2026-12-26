@@ -72,6 +72,20 @@ enum class PortLedState {
 }
 
 @Serializable
+enum class SwitchportMode(val cliLabel: String) {
+    ACCESS("static access"),
+    TRUNK("trunk"),
+    DYNAMIC_AUTO("dynamic auto"),
+    DYNAMIC_DESIRABLE("dynamic desirable")
+}
+
+@Serializable
+enum class ErrDisableReason(val cliLabel: String) {
+    BPDU_GUARD("bpduguard"),
+    PORT_SECURITY("psecure-violation")
+}
+
+@Serializable
 data class InterfaceCounters(
     var rxFrames: Long = 0L,
     var txFrames: Long = 0L,
@@ -105,7 +119,8 @@ class NetworkInterface(
     val mediaRole: MediaRole,
     initialAdminState: AdminState = AdminState.UP,
     autoMdixEnabled: Boolean = true,
-    var accessVlan: VlanId = VlanId.DEFAULT
+    var accessVlan: VlanId = VlanId.DEFAULT,
+    var isSwitchport: Boolean = mediaRole == MediaRole.MDIX
 ) {
     var description: String = ""
     var adminState: AdminState = initialAdminState
@@ -132,6 +147,34 @@ class NetworkInterface(
     var protocolStatus: ProtocolStatus = ProtocolStatus.DOWN
         internal set
 
+    var errDisableReason: ErrDisableReason? = null
+        internal set
+
+    /**
+     * Set to `true` by STP/RSTP/MST when this port is currently Blocking, Listening,
+     * Learning, or Root-Inconsistent so the Topology Canvas displays an Amber LED.
+     */
+    var stpBlockingOrTransitioning: Boolean = false
+        internal set
+
+    // Layer 2 Switchport & 802.1Q Trunk settings
+    var switchportMode: SwitchportMode = SwitchportMode.DYNAMIC_AUTO
+    var operationalTrunk: Boolean = false
+    var trunkNativeVlan: VlanId = VlanId.DEFAULT
+    var voiceVlan: VlanId? = null
+    var dtpNonegotiate: Boolean = false
+    /**
+     * `null` means all VLANs 1..4094 are allowed (Cisco default); non-null restricts allowed VLAN IDs.
+     */
+    var allowedTrunkVlans: MutableSet<VlanId>? = null
+
+    // Router-on-a-Stick 802.1Q subinterface encapsulation
+    var dot1qEncapsulationVlan: VlanId? = null
+    var isDot1qNative: Boolean = false
+
+    // EtherChannel membership (null when standalone)
+    var channelGroupId: Int? = null
+
     var ipAddress: Ipv4InterfaceAddress? = null
 
     var connectedLinkId: LinkId? = null
@@ -139,14 +182,23 @@ class NetworkInterface(
 
     val counters: InterfaceCounters = InterfaceCounters()
 
+    val isErrDisabled: Boolean get() = errDisableReason != null
+
     val isUpUp: Boolean
         get() = adminState == AdminState.UP &&
+            errDisableReason == null &&
             lineStatus == LineStatus.UP &&
             protocolStatus == ProtocolStatus.UP
+
+    fun isVlanAllowedOnTrunk(vlanId: VlanId): Boolean {
+        val explicit = allowedTrunkVlans ?: return true
+        return vlanId in explicit
+    }
 
     /**
      * Exact Cisco IOS interface status string:
      * - `administratively down/down`
+     * - `err-disabled (down/down)`
      * - `up/up`
      * - `up/down`
      * - `down/down`
@@ -154,6 +206,7 @@ class NetworkInterface(
     val ciscoStatusString: String
         get() = when {
             adminState == AdminState.ADMIN_DOWN -> "administratively down/down"
+            errDisableReason != null -> "err-disabled (down/down)"
             lineStatus == LineStatus.UP && protocolStatus == ProtocolStatus.UP -> "up/up"
             lineStatus == LineStatus.UP && protocolStatus == ProtocolStatus.DOWN -> "up/down"
             else -> "down/down"
@@ -162,8 +215,9 @@ class NetworkInterface(
     val ledState: PortLedState
         get() = when {
             connectedLinkId == null -> PortLedState.OFF
-            isUpUp -> PortLedState.GREEN_UP
-            else -> PortLedState.RED_DOWN
+            !isUpUp -> PortLedState.RED_DOWN
+            stpBlockingOrTransitioning -> PortLedState.AMBER_TRANSITION
+            else -> PortLedState.GREEN_UP
         }
 
     /**
@@ -288,6 +342,15 @@ class VirtualLink(
                     negotiatedDuplexA = DuplexMode.AUTO,
                     negotiatedDuplexB = DuplexMode.AUTO,
                     failureReason = "Interface administratively down"
+                )
+            }
+            if (ifaceA.isErrDisabled || ifaceB.isErrDisabled) {
+                return LinkNegotiationResult(
+                    isPhysicalUp = false,
+                    negotiatedSpeed = LinkSpeed.AUTO,
+                    negotiatedDuplexA = DuplexMode.AUTO,
+                    negotiatedDuplexB = DuplexMode.AUTO,
+                    failureReason = "Interface err-disabled (${ifaceA.errDisableReason?.cliLabel ?: ifaceB.errDisableReason?.cliLabel})"
                 )
             }
 
