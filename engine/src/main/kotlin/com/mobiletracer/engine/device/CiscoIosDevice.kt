@@ -383,6 +383,9 @@ abstract class CiscoIosDevice(
             if (iface.configuredDuplex != DuplexMode.AUTO) {
                 appendLine(" duplex ${iface.configuredDuplex.label}")
             }
+            if (iface.clockRateBps != null) {
+                appendLine(" clock rate ${iface.clockRateBps}")
+            }
             if (!iface.autoMdixEnabled) {
                 appendLine(" no mdix auto")
             }

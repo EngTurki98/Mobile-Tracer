@@ -811,5 +811,27 @@ internal object IosPhase4Commands {
                 }
             }
         }
+
+        // Serial DCE clock rate
+        ifaceRoot.keyword(name = "clock", help = "Configure serial interface clock", negatable = true) {
+            keyword(
+                name = "rate",
+                help = "Configure serial interface clock speed",
+                negatable = true,
+                negateExecutor = { ctx ->
+                    forEachTarget(ctx) { ctx.device.setInterfaceClockRate(it.name, null) }
+                    CliActionResult()
+                }
+            ) {
+                arg(
+                    matcher = CliMatcher.IntRangeArg("bps", 1200, 4_000_000, helpText = "Speed (bits per second, e.g. 64000)"),
+                    executor = { ctx ->
+                        val bps = ctx.getInt("bps").toLong()
+                        forEachTarget(ctx) { ctx.device.setInterfaceClockRate(it.name, bps) }
+                        CliActionResult()
+                    }
+                )
+            }
+        }
     }
 }

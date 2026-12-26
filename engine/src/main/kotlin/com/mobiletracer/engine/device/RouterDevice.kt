@@ -64,6 +64,13 @@ class RouterDevice(
         }
     )
 
+    private val moduleMacGenerator = macGenerator
+
+    override fun nextModuleMacAddress() = moduleMacGenerator.next()
+    override fun defaultModuleAdminState(): AdminState = AdminState.ADMIN_DOWN
+    override fun defaultModuleMediaRole(): MediaRole = MediaRole.MDI
+    override fun defaultModuleIsSwitchport(): Boolean = false
+
     init {
         for (port in 0 until gigabitPorts) {
             registerInterface(
@@ -79,6 +86,35 @@ class RouterDevice(
                 )
             )
         }
+        registerHardwareSlot(
+            com.mobiletracer.engine.physical.HardwareSlot(
+                slotIndex = 0,
+                label = "HWIC / NIM Slot 0",
+                acceptedModules = setOf(
+                    com.mobiletracer.engine.physical.HardwareModuleType.HWIC_2T,
+                    com.mobiletracer.engine.physical.HardwareModuleType.NIM_2T,
+                    com.mobiletracer.engine.physical.HardwareModuleType.HWIC_4ESW
+                )
+            )
+        )
+        registerHardwareSlot(
+            com.mobiletracer.engine.physical.HardwareSlot(
+                slotIndex = 1,
+                label = "HWIC / NIM Slot 1",
+                acceptedModules = setOf(
+                    com.mobiletracer.engine.physical.HardwareModuleType.HWIC_2T,
+                    com.mobiletracer.engine.physical.HardwareModuleType.NIM_2T,
+                    com.mobiletracer.engine.physical.HardwareModuleType.HWIC_4ESW
+                )
+            )
+        )
+        registerHardwareSlot(
+            com.mobiletracer.engine.physical.HardwareSlot(
+                slotIndex = 2,
+                label = "SFP Optical Bay",
+                acceptedModules = setOf(com.mobiletracer.engine.physical.HardwareModuleType.GLC_LH_SMD)
+            )
+        )
     }
 
     /**

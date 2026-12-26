@@ -175,6 +175,10 @@ class NetworkInterface(
     // EtherChannel membership (null when standalone)
     var channelGroupId: Int? = null
 
+    // Serial WAN DCE/DTE state (DCE endpoint requires clockRateBps > 0 to bring link up)
+    var clockRateBps: Long? = null
+    var isSerialDce: Boolean = false
+
     var ipAddress: Ipv4InterfaceAddress? = null
 
     var connectedLinkId: LinkId? = null
@@ -351,6 +355,27 @@ class VirtualLink(
                     negotiatedDuplexA = DuplexMode.AUTO,
                     negotiatedDuplexB = DuplexMode.AUTO,
                     failureReason = "Interface err-disabled (${ifaceA.errDisableReason?.cliLabel ?: ifaceB.errDisableReason?.cliLabel})"
+                )
+            }
+
+            // Serial DCE/DTE cable: endpoint A is DCE and requires a configured `clock rate`
+            if (cableType == CableType.SERIAL_DCE_DTE) {
+                ifaceA.isSerialDce = true
+                ifaceB.isSerialDce = false
+                if ((ifaceA.clockRateBps ?: 0L) <= 0L) {
+                    return LinkNegotiationResult(
+                        isPhysicalUp = false,
+                        negotiatedSpeed = LinkSpeed.AUTO,
+                        negotiatedDuplexA = DuplexMode.FULL,
+                        negotiatedDuplexB = DuplexMode.FULL,
+                        failureReason = "Serial DCE interface ${ifaceA.name.shortName} requires 'clock rate'"
+                    )
+                }
+                return LinkNegotiationResult(
+                    isPhysicalUp = true,
+                    negotiatedSpeed = LinkSpeed.MBPS_10,
+                    negotiatedDuplexA = DuplexMode.FULL,
+                    negotiatedDuplexB = DuplexMode.FULL
                 )
             }
 

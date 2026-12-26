@@ -52,7 +52,8 @@ data class MtrDeviceSnapshot(
     val pcSubnetMask: String? = null,
     val pcDefaultGateway: String? = null,
     val runningConfig: String? = null,
-    val startupConfig: String? = null
+    val startupConfig: String? = null,
+    val installedModules: Map<Int, com.mobiletracer.engine.physical.HardwareModuleType> = emptyMap()
 )
 
 @Serializable
@@ -109,7 +110,10 @@ object MtrLabSerializer {
                     canvasY = device.canvasY,
                     poweredOn = device.poweredOn,
                     runningConfig = device.generateRunningConfig(),
-                    startupConfig = device.startupConfig
+                    startupConfig = device.startupConfig,
+                    installedModules = device.hardwareSlots
+                        .filterValues { it.installedModule != com.mobiletracer.engine.physical.HardwareModuleType.EMPTY }
+                        .mapValues { it.value.installedModule }
                 )
                 else -> MtrDeviceSnapshot(
                     id = device.id.value,
@@ -232,6 +236,14 @@ object MtrLabSerializer {
             }
 
             engine.topology.addDevice(device)
+
+            if (snap.installedModules.isNotEmpty()) {
+                device.powerOff()
+                for ((slotIdx, modType) in snap.installedModules.entries.sortedBy { it.key }) {
+                    device.installModule(slotIdx, modType)
+                }
+                device.powerOn()
+            }
 
             if (device is CiscoIosDevice) {
                 if (!snap.runningConfig.isNullOrBlank()) {

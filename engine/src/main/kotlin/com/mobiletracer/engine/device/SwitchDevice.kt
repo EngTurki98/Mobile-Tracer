@@ -107,6 +107,13 @@ open class SwitchDevice(
 
     private var agingTimerHandle: EventHandle? = null
 
+    private val moduleMacGenerator = macGenerator
+
+    override fun nextModuleMacAddress() = moduleMacGenerator.next()
+    override fun defaultModuleAdminState(): AdminState = AdminState.UP
+    override fun defaultModuleMediaRole(): MediaRole = MediaRole.MDIX
+    override fun defaultModuleIsSwitchport(): Boolean = true
+
     init {
         for (port in 1..fastEthernetPorts) {
             registerInterface(
@@ -136,6 +143,20 @@ open class SwitchDevice(
                 )
             )
         }
+        registerHardwareSlot(
+            com.mobiletracer.engine.physical.HardwareSlot(
+                slotIndex = 0,
+                label = "SFP Uplink Bay 1",
+                acceptedModules = setOf(com.mobiletracer.engine.physical.HardwareModuleType.GLC_LH_SMD)
+            )
+        )
+        registerHardwareSlot(
+            com.mobiletracer.engine.physical.HardwareSlot(
+                slotIndex = 1,
+                label = "SFP Uplink Bay 2",
+                acceptedModules = setOf(com.mobiletracer.engine.physical.HardwareModuleType.GLC_LH_SMD)
+            )
+        )
     }
 
     fun setMacAgingTimeMs(newAgingTimeMs: Long) {

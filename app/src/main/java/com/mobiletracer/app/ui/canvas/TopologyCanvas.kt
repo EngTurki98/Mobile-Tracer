@@ -74,10 +74,12 @@ fun TopologyCanvas(
     selectedDeviceId: DeviceId?,
     activeTool: WorkspaceTool,
     cableDraft: CableDraftState,
+    activeSimHop: com.mobiletracer.engine.sim.SimulationPacketHop? = null,
     showPortLabels: Boolean,
     snapToGrid: Boolean,
     darkMode: Boolean,
     onDeviceTap: (DeviceId) -> Unit,
+    onEnvelopeTap: (com.mobiletracer.engine.sim.SimulationPacketHop) -> Unit = {},
     onCanvasBackgroundTap: () -> Unit,
     onDeviceMoved: (DeviceId, Float, Float, Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -85,10 +87,23 @@ fun TopologyCanvas(
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset(40f, 40f)) }
 
+    val envelopeProgress = remember { androidx.compose.animation.core.Animatable(0f) }
+    androidx.compose.runtime.LaunchedEffect(activeSimHop?.hopId) {
+        if (activeSimHop != null) {
+            envelopeProgress.snapTo(0.12f)
+            envelopeProgress.animateTo(
+                targetValue = 0.88f,
+                animationSpec = androidx.compose.animation.core.tween(durationMillis = 650)
+            )
+        }
+    }
+
     val latestDevices by rememberUpdatedState(devices)
     val latestSnap by rememberUpdatedState(snapToGrid)
     val latestTool by rememberUpdatedState(activeTool)
+    val latestActiveHop by rememberUpdatedState(activeSimHop)
     val latestOnTap by rememberUpdatedState(onDeviceTap)
+    val latestOnEnvelopeTap by rememberUpdatedState(onEnvelopeTap)
     val latestOnBgTap by rememberUpdatedState(onCanvasBackgroundTap)
     val latestOnMove by rememberUpdatedState(onDeviceMoved)
 
@@ -118,9 +133,24 @@ fun TopologyCanvas(
                             y = (downPos.y - panOffset.y) / scale
                         )
 
-                        val hitDevice = latestDevices.lastOrNull { dev ->
-                            hypot(dev.x - downWorld.x, dev.y - downWorld.y) <= DEVICE_HIT_RADIUS_WORLD
-                        }
+                        // Check animated PDU envelope hit first so users can tap envelopes directly to inspect!
+                        val currentHop = latestActiveHop
+                        val hitEnvelope = if (currentHop != null) {
+                            val srcDev = latestDevices.firstOrNull { it.id == currentHop.sourceDeviceId }
+                            val dstDev = latestDevices.firstOrNull { it.id == currentHop.targetDeviceId }
+                            if (srcDev != null && dstDev != null) {
+                                val t = envelopeProgress.value
+                                val envWorldX = srcDev.x + (dstDev.x - srcDev.x) * t
+                                val envWorldY = srcDev.y + (dstDev.y - srcDev.y) * t
+                                hypot(envWorldX - downWorld.x, envWorldY - downWorld.y) <= 42f
+                            } else false
+                        } else false
+
+                        val hitDevice = if (!hitEnvelope) {
+                            latestDevices.lastOrNull { dev ->
+                                hypot(dev.x - downWorld.x, dev.y - downWorld.y) <= DEVICE_HIT_RADIUS_WORLD
+                            }
+                        } else null
 
                         var dragged = false
                         var dragDeviceId: DeviceId? = if (latestTool == WorkspaceTool.SELECT_MOVE) hitDevice?.id else null
@@ -132,10 +162,10 @@ fun TopologyCanvas(
                             val activePointers = event.changes.filter { it.pressed }
                             if (activePointers.isEmpty()) {
                                 if (!dragged) {
-                                    if (hitDevice != null) {
-                                        latestOnTap(hitDevice.id)
-                                    } else {
-                                        latestOnBgTap()
+                                    when {
+                                        hitEnvelope && currentHop != null -> latestOnEnvelopeTap(currentHop)
+                                        hitDevice != null -> latestOnTap(hitDevice.id)
+                                        else -> latestOnBgTap()
                                     }
                                 } else if (dragDeviceId != null && latestSnap) {
                                     latestOnMove(dragDeviceId, currentDragX, currentDragY, true)
@@ -216,6 +246,27 @@ fun TopologyCanvas(
                     subLabelColor = subLabelColor,
                     textMeasurer = textMeasurer
                 )
+            }
+
+            // Draw animated color-coded PDU envelope along the active Simulation Mode hop
+            if (activeSimHop != null) {
+                val srcDev = deviceById[activeSimHop.sourceDeviceId]
+                val dstDev = deviceById[activeSimHop.targetDeviceId]
+                if (srcDev != null && dstDev != null) {
+                    val t = envelopeProgress.value
+                    val envWorld = Offset(
+                        x = srcDev.x + (dstDev.x - srcDev.x) * t,
+                        y = srcDev.y + (dstDev.y - srcDev.y) * t
+                    )
+                    val envScreen = worldToScreen(envWorld, scale, panOffset)
+                    drawAnimatedPduEnvelope(
+                        center = envScreen,
+                        protocolTag = activeSimHop.protocolTag,
+                        isDropped = activeSimHop.isDropped,
+                        scale = scale,
+                        textMeasurer = textMeasurer
+                    )
+                }
             }
         }
 
@@ -587,4 +638,68 @@ private fun DrawScope.drawPcIcon(center: Offset, r: Float, alpha: Float, powered
         strokeWidth = (r * 0.14f).coerceAtLeast(3f),
         cap = StrokeCap.Round
     )
+}
+
+private fun DrawScope.drawAnimatedPduEnvelope(
+    center: Offset,
+    protocolTag: String,
+    isDropped: Boolean,
+    scale: Float,
+    textMeasurer: TextMeasurer
+) {
+    val color = com.mobiletracer.app.ui.inspector.protocolBadgeColor(protocolTag, isDropped)
+    val w = (46f * scale).coerceIn(34f, 64f)
+    val h = (28f * scale).coerceIn(22f, 40f)
+    val topLeft = Offset(center.x - w / 2f, center.y - h / 2f)
+
+    // Soft glow halo
+    drawRoundRect(
+        color = color.copy(alpha = 0.28f),
+        topLeft = Offset(topLeft.x - 5f, topLeft.y - 5f),
+        size = Size(w + 10f, h + 10f),
+        cornerRadius = CornerRadius(10f, 10f)
+    )
+    // Envelope body
+    drawRoundRect(
+        color = color,
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(6f, 6f)
+    )
+    drawRoundRect(
+        color = Color.White.copy(alpha = 0.9f),
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = CornerRadius(6f, 6f),
+        style = Stroke(width = 1.6f)
+    )
+    // Envelope flap V-line
+    val flapPath = Path().apply {
+        moveTo(topLeft.x + 2f, topLeft.y + 2f)
+        lineTo(center.x, center.y + 1f)
+        lineTo(topLeft.x + w - 2f, topLeft.y + 2f)
+    }
+    drawPath(flapPath, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 1.4f))
+
+    // Protocol tag pill underneath
+    val label = if (isDropped) "✕ $protocolTag" else protocolTag
+    val layout = textMeasurer.measure(
+        text = label,
+        style = TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color.White
+        )
+    )
+    val pillW = layout.size.width + 8f
+    val pillH = layout.size.height + 3f
+    val pillTop = Offset(center.x - pillW / 2f, topLeft.y + h + 3f)
+    drawRoundRect(
+        color = Color(0xDD020617),
+        topLeft = pillTop,
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(4f, 4f)
+    )
+    drawText(layout, topLeft = Offset(pillTop.x + 4f, pillTop.y + 1.5f))
 }

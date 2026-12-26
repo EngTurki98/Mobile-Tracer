@@ -43,6 +43,14 @@ data class PortOptionUi(
     val ledState: PortLedState
 )
 
+data class HardwareSlotUi(
+    val slotIndex: Int,
+    val label: String,
+    val installedModule: com.mobiletracer.engine.physical.HardwareModuleType,
+    val acceptedModules: List<com.mobiletracer.engine.physical.HardwareModuleType>,
+    val installedInterfaces: List<String>
+)
+
 data class DeviceNodeUi(
     val id: DeviceId,
     val hostname: String,
@@ -53,7 +61,8 @@ data class DeviceNodeUi(
     val primaryIpLabel: String?,
     val upPortCount: Int,
     val totalPortCount: Int,
-    val ports: List<PortOptionUi>
+    val ports: List<PortOptionUi>,
+    val hardwareSlots: List<HardwareSlotUi> = emptyList()
 )
 
 data class LinkUi(
@@ -94,7 +103,8 @@ data class PcDesktopUiState(
 
 enum class WorkspaceTool {
     SELECT_MOVE,
-    CABLE
+    CABLE,
+    SIMPLE_PDU
 }
 
 data class CableDraftState(
@@ -113,6 +123,16 @@ data class WorkspaceUiState(
     val openSheetDeviceId: DeviceId? = null,
     val activeTool: WorkspaceTool = WorkspaceTool.SELECT_MOVE,
     val cableDraft: CableDraftState = CableDraftState(),
+    val pduSourceDeviceId: DeviceId? = null,
+    val isSimulationMode: Boolean = false,
+    val isAutoPlayingSim: Boolean = false,
+    val simHops: List<com.mobiletracer.engine.sim.SimulationPacketHop> = emptyList(),
+    val activeSimHop: com.mobiletracer.engine.sim.SimulationPacketHop? = null,
+    val activeSimIndex: Int = -1,
+    val visibleProtocols: Set<String> = com.mobiletracer.engine.sim.SimulationModeController.DEFAULT_PROTOCOLS,
+    val inspectedHop: com.mobiletracer.engine.sim.SimulationPacketHop? = null,
+    val physicalRackDeviceId: DeviceId? = null,
+    val hardwareSwapFeedback: String? = null,
     val showPortLabels: Boolean = true,
     val snapToGrid: Boolean = true,
     val darkMode: Boolean = true,
@@ -134,7 +154,10 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
     private val macGenerator = MacAddressGenerator(oui = 0x000C_29L, initialNic = 0x0020_01L)
 
     private var engine: SimulationEngine = SimulationEngine(initialMode = SimMode.REALTIME)
+    private var simController: com.mobiletracer.engine.sim.SimulationModeController =
+        com.mobiletracer.engine.sim.SimulationModeController(engine)
     private var snapshotCollectorJob: Job? = null
+    private var simAutoPlayJob: Job? = null
 
     private val iosScrollbacks = mutableMapOf<DeviceId, MutableList<String>>()
     private val iosInputBuffers = mutableMapOf<DeviceId, String>()
@@ -232,6 +255,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
     private fun attachNewEngine(newEngine: SimulationEngine, labName: String, banner: String?) {
         engine.stopRealtimeLoop()
         snapshotCollectorJob?.cancel()
+        simAutoPlayJob?.cancel()
 
         iosScrollbacks.clear()
         iosInputBuffers.clear()
@@ -241,6 +265,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         pcCmdRunning.clear()
 
         engine = newEngine
+        simController = com.mobiletracer.engine.sim.SimulationModeController(engine)
         engine.startRealtimeLoop(scope = viewModelScope, tickIntervalMs = 20L)
 
         _uiState.update { current ->
@@ -250,6 +275,15 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 openSheetDeviceId = null,
                 activeTool = WorkspaceTool.SELECT_MOVE,
                 cableDraft = CableDraftState(),
+                pduSourceDeviceId = null,
+                isSimulationMode = false,
+                isAutoPlayingSim = false,
+                simHops = emptyList(),
+                activeSimHop = null,
+                activeSimIndex = -1,
+                inspectedHop = null,
+                physicalRackDeviceId = null,
+                hardwareSwapFeedback = null,
                 iosTerminal = null,
                 pcDesktop = null,
                 statusBanner = banner
@@ -364,8 +398,68 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             handleCableDeviceTap(deviceId)
             return
         }
+        if (state.activeTool == WorkspaceTool.SIMPLE_PDU) {
+            handleSimplePduDeviceTap(deviceId)
+            return
+        }
         _uiState.update { it.copy(selectedDeviceId = deviceId) }
         openDeviceConsole(deviceId)
+    }
+
+    private fun handleSimplePduDeviceTap(deviceId: DeviceId) {
+        val sourceId = _uiState.value.pduSourceDeviceId
+        if (sourceId == null) {
+            val dev = engine.topology.getDevice(deviceId)
+            if (dev !is PcDevice && dev !is RouterDevice && dev !is com.mobiletracer.engine.device.MultilayerSwitchDevice) {
+                _uiState.update { it.copy(statusBanner = "Select an IP-capable source device (PC, Router, or L3 Switch).") }
+                return
+            }
+            _uiState.update {
+                it.copy(
+                    pduSourceDeviceId = deviceId,
+                    statusBanner = "PDU Source: ${dev.hostname}. Now tap the destination device."
+                )
+            }
+            return
+        }
+        if (sourceId == deviceId) {
+            _uiState.update { it.copy(pduSourceDeviceId = null, statusBanner = "Cancelled Simple PDU selection.") }
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            val src = engine.topology.getDevice(sourceId)
+            val dst = engine.topology.getDevice(deviceId)
+            val targetIp = when (dst) {
+                is PcDevice -> dst.ipv4Address?.address
+                else -> dst?.interfaces?.values?.firstOrNull { it.ipAddress != null }?.ipAddress?.address
+            }
+            if (src == null || dst == null || targetIp == null) {
+                _uiState.update {
+                    it.copy(
+                        pduSourceDeviceId = null,
+                        statusBanner = "Destination ${dst?.hostname ?: ""} has no IPv4 address configured."
+                    )
+                }
+                return@launch
+            }
+            when (src) {
+                is PcDevice -> src.startPing(targetIp, count = 1, timeoutMs = 2_000L)
+                is RouterDevice -> src.startPing(targetIp, count = 1, timeoutMs = 2_000L)
+                is com.mobiletracer.engine.device.MultilayerSwitchDevice -> src.startPing(targetIp, count = 1, timeoutMs = 2_000L)
+            }
+            _uiState.update {
+                it.copy(
+                    pduSourceDeviceId = null,
+                    statusBanner = "Injected ICMP Echo PDU: ${src.hostname} → ${dst.hostname} ($targetIp)"
+                )
+            }
+            if (_uiState.value.isSimulationMode) {
+                simController.stepForward()
+                publishSimulationState()
+            }
+            publishTopologyState()
+        }
     }
 
     fun onCanvasBackgroundTapped() {
@@ -864,6 +958,184 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(statusBanner = null) }
     }
 
+    // --- Phase 5: Simulation Mode, PDU Inspector & Physical Rack View ---
+
+    fun toggleSimulationMode() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val currentlySim = _uiState.value.isSimulationMode
+            if (currentlySim) {
+                simAutoPlayJob?.cancel()
+                simAutoPlayJob = null
+                engine.startRealtimeLoop(scope = viewModelScope, tickIntervalMs = 20L)
+                _uiState.update {
+                    it.copy(
+                        isSimulationMode = false,
+                        isAutoPlayingSim = false,
+                        statusBanner = "Switched to Realtime Mode"
+                    )
+                }
+            } else {
+                simController.enterSimulationMode()
+                _uiState.update {
+                    it.copy(
+                        isSimulationMode = true,
+                        isAutoPlayingSim = false,
+                        statusBanner = "Simulation Mode active — tap PDU tool or Ping, then Step ▶ to animate envelopes!"
+                    )
+                }
+                publishSimulationState()
+            }
+        }
+    }
+
+    fun stepSimulationForward() {
+        viewModelScope.launch(Dispatchers.Default) {
+            if (!_uiState.value.isSimulationMode) {
+                simController.enterSimulationMode()
+            }
+            val hop = simController.stepForward()
+            publishTopologyState()
+            publishSimulationState()
+            if (hop == null) {
+                _uiState.update { it.copy(statusBanner = "No pending packet events in queue.") }
+            }
+        }
+    }
+
+    fun stepSimulationBackward() {
+        viewModelScope.launch(Dispatchers.Default) {
+            simController.stepBackward()
+            publishSimulationState()
+        }
+    }
+
+    fun toggleSimulationAutoPlay() {
+        if (_uiState.value.isAutoPlayingSim) {
+            simAutoPlayJob?.cancel()
+            simAutoPlayJob = null
+            _uiState.update { it.copy(isAutoPlayingSim = false) }
+            return
+        }
+        _uiState.update { it.copy(isAutoPlayingSim = true) }
+        simAutoPlayJob = viewModelScope.launch(Dispatchers.Default) {
+            while (true) {
+                val hop = simController.stepForward()
+                publishTopologyState()
+                publishSimulationState()
+                if (hop == null) {
+                    _uiState.update { it.copy(isAutoPlayingSim = false) }
+                    break
+                }
+                kotlinx.coroutines.delay(850L)
+            }
+        }
+    }
+
+    fun selectSimulationHop(hopId: Long) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val hop = simController.selectHop(hopId)
+            publishSimulationState()
+            if (hop != null) {
+                _uiState.update { it.copy(inspectedHop = hop) }
+            }
+        }
+    }
+
+    fun clearSimulationTimeline() {
+        viewModelScope.launch(Dispatchers.Default) {
+            simAutoPlayJob?.cancel()
+            simController.clearTimeline()
+            _uiState.update { it.copy(isAutoPlayingSim = false, inspectedHop = null) }
+            publishSimulationState()
+        }
+    }
+
+    fun toggleProtocolFilter(protocol: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val key = com.mobiletracer.engine.sim.SimulationModeController.normalizeProtocolKey(protocol)
+            val currentlyVisible = key in simController.visibleProtocols
+            simController.setProtocolVisible(key, !currentlyVisible)
+            publishSimulationState()
+        }
+    }
+
+    fun setAllProtocolsVisible(visible: Boolean) {
+        viewModelScope.launch(Dispatchers.Default) {
+            simController.setVisibleProtocols(
+                if (visible) com.mobiletracer.engine.sim.SimulationModeController.DEFAULT_PROTOCOLS else emptySet()
+            )
+            publishSimulationState()
+        }
+    }
+
+    fun openPduInspector(hop: com.mobiletracer.engine.sim.SimulationPacketHop?) {
+        _uiState.update { it.copy(inspectedHop = hop) }
+    }
+
+    fun closePduInspector() {
+        _uiState.update { it.copy(inspectedHop = null) }
+    }
+
+    fun openPhysicalRack(deviceId: DeviceId) {
+        _uiState.update {
+            it.copy(
+                physicalRackDeviceId = deviceId,
+                hardwareSwapFeedback = null
+            )
+        }
+    }
+
+    fun closePhysicalRack() {
+        _uiState.update { it.copy(physicalRackDeviceId = null, hardwareSwapFeedback = null) }
+    }
+
+    fun installModuleOnDevice(
+        deviceId: DeviceId,
+        slotIndex: Int,
+        moduleType: com.mobiletracer.engine.physical.HardwareModuleType
+    ) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) ?: return@launch
+            val feedback = when (val res = device.installModule(slotIndex, moduleType)) {
+                is com.mobiletracer.engine.physical.HardwareSwapResult.Success ->
+                    "Installed ${res.module.code} into slot $slotIndex (ports: ${res.interfaces.joinToString { it.shortName }})"
+                is com.mobiletracer.engine.physical.HardwareSwapResult.Rejected ->
+                    res.reason
+            }
+            _uiState.update { it.copy(hardwareSwapFeedback = feedback) }
+            publishTopologyState()
+        }
+    }
+
+    fun removeModuleFromDevice(deviceId: DeviceId, slotIndex: Int) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val device = engine.topology.getDevice(deviceId) ?: return@launch
+            val feedback = when (val res = device.removeModule(slotIndex)) {
+                is com.mobiletracer.engine.physical.HardwareSwapResult.Success ->
+                    "Removed module from slot $slotIndex"
+                is com.mobiletracer.engine.physical.HardwareSwapResult.Rejected ->
+                    res.reason
+            }
+            _uiState.update { it.copy(hardwareSwapFeedback = feedback) }
+            publishTopologyState()
+        }
+    }
+
+    private fun publishSimulationState() {
+        val hops = simController.filteredHops
+        val active = simController.currentHop
+        val idx = simController.currentCursorPosition
+        val protos = simController.visibleProtocols.toSet()
+        _uiState.update {
+            it.copy(
+                simHops = hops,
+                activeSimHop = active,
+                activeSimIndex = idx,
+                visibleProtocols = protos
+            )
+        }
+    }
+
     private fun refreshSavedLabsList() {
         viewModelScope.launch(Dispatchers.IO) {
             val labs = storage.listSavedLabs()
@@ -885,6 +1157,17 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                         ledState = iface.ledState
                     )
                 }
+            val slots = device.hardwareSlots.values
+                .sortedBy { it.slotIndex }
+                .map { slot ->
+                    HardwareSlotUi(
+                        slotIndex = slot.slotIndex,
+                        label = slot.label,
+                        installedModule = slot.installedModule,
+                        acceptedModules = slot.acceptedModules.toList(),
+                        installedInterfaces = slot.installedInterfaces.map { it.shortName }
+                    )
+                }
             val primaryIp = when (device) {
                 is PcDevice -> device.ipv4Address?.toCidrString()
                 else -> device.interfaces.values.firstOrNull { it.ipAddress != null }?.ipAddress?.toCidrString()
@@ -899,7 +1182,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 primaryIpLabel = primaryIp,
                 upPortCount = ports.count { it.ledState == PortLedState.GREEN_UP },
                 totalPortCount = ports.size,
-                ports = ports
+                ports = ports,
+                hardwareSlots = slots
             )
         }
 
@@ -940,6 +1224,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        simAutoPlayJob?.cancel()
         engine.stopRealtimeLoop()
         super.onCleared()
     }

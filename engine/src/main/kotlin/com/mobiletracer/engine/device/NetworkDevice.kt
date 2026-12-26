@@ -92,11 +92,119 @@ abstract class NetworkDevice(
         topology?.renegotiateLinksForInterface(id, interfaceName)
     }
 
+    protected val _hardwareSlots = LinkedHashMap<Int, com.mobiletracer.engine.physical.HardwareSlot>()
+    val hardwareSlots: Map<Int, com.mobiletracer.engine.physical.HardwareSlot> get() = _hardwareSlots
+
+    protected open fun nextModuleMacAddress(): com.mobiletracer.engine.model.MacAddress =
+        com.mobiletracer.engine.model.MacAddressGenerator(oui = 0x000C_29L).next()
+
+    protected open fun defaultModuleAdminState(): AdminState = AdminState.UP
+
+    protected open fun defaultModuleMediaRole(): com.mobiletracer.engine.physical.MediaRole =
+        com.mobiletracer.engine.physical.MediaRole.MDI
+
+    protected open fun defaultModuleIsSwitchport(): Boolean = false
+
+    protected fun registerHardwareSlot(slot: com.mobiletracer.engine.physical.HardwareSlot) {
+        _hardwareSlots[slot.slotIndex] = slot
+    }
+
+    /**
+     * Installs or replaces a modular hardware card (e.g. `HWIC-2T`, `NIM-2T`, `GLC-LH-SMD`).
+     * Enforces authentic Cisco hardware safety: the device MUST be powered OFF first.
+     */
+    fun installModule(
+        slotIndex: Int,
+        moduleType: com.mobiletracer.engine.physical.HardwareModuleType
+    ): com.mobiletracer.engine.physical.HardwareSwapResult {
+        if (poweredOn) {
+            return com.mobiletracer.engine.physical.HardwareSwapResult.Rejected(
+                "Cannot add/remove a module when the power is on. Turn off the power switch first."
+            )
+        }
+        val slot = _hardwareSlots[slotIndex]
+            ?: return com.mobiletracer.engine.physical.HardwareSwapResult.Rejected("Hardware slot $slotIndex does not exist on $hostname.")
+
+        if (moduleType == com.mobiletracer.engine.physical.HardwareModuleType.EMPTY) {
+            return removeModule(slotIndex)
+        }
+
+        if (moduleType !in slot.acceptedModules) {
+            return com.mobiletracer.engine.physical.HardwareSwapResult.Rejected(
+                "Module ${moduleType.code} is not compatible with ${slot.label}."
+            )
+        }
+
+        // Remove any previously installed module in this slot first
+        if (slot.installedModule != com.mobiletracer.engine.physical.HardwareModuleType.EMPTY) {
+            removeModuleLocked(slot)
+        }
+
+        val added = mutableListOf<InterfaceName>()
+        for (portName in moduleType.generatePortNames(slotIndex)) {
+            val iface = NetworkInterface(
+                deviceId = id,
+                name = portName,
+                macAddress = nextModuleMacAddress(),
+                maxSpeed = moduleType.portMaxSpeed,
+                mediaRole = defaultModuleMediaRole(),
+                initialAdminState = defaultModuleAdminState(),
+                autoMdixEnabled = true,
+                isSwitchport = defaultModuleIsSwitchport() &&
+                    moduleType.portInterfaceType != com.mobiletracer.engine.model.InterfaceType.SERIAL
+            )
+            registerInterface(iface)
+            slot.installedInterfaces.add(portName)
+            added.add(portName)
+        }
+        slot.installedModule = moduleType
+        return com.mobiletracer.engine.physical.HardwareSwapResult.Success(slotIndex, moduleType, added)
+    }
+
+    fun removeModule(slotIndex: Int): com.mobiletracer.engine.physical.HardwareSwapResult {
+        if (poweredOn) {
+            return com.mobiletracer.engine.physical.HardwareSwapResult.Rejected(
+                "Cannot add/remove a module when the power is on. Turn off the power switch first."
+            )
+        }
+        val slot = _hardwareSlots[slotIndex]
+            ?: return com.mobiletracer.engine.physical.HardwareSwapResult.Rejected("Hardware slot $slotIndex does not exist on $hostname.")
+
+        val removed = removeModuleLocked(slot)
+        return com.mobiletracer.engine.physical.HardwareSwapResult.Success(
+            slotIndex = slotIndex,
+            module = com.mobiletracer.engine.physical.HardwareModuleType.EMPTY,
+            interfaces = removed
+        )
+    }
+
+    private fun removeModuleLocked(slot: com.mobiletracer.engine.physical.HardwareSlot): List<InterfaceName> {
+        val removed = slot.installedInterfaces.toList()
+        for (portName in removed) {
+            val linkId = _interfaces[portName]?.connectedLinkId
+            if (linkId != null) {
+                topology?.disconnect(linkId)
+            }
+            _interfaces.remove(portName)
+        }
+        slot.installedInterfaces.clear()
+        slot.installedModule = com.mobiletracer.engine.physical.HardwareModuleType.EMPTY
+        return removed
+    }
+
     fun setInterfaceAutoMdix(interfaceName: InterfaceName, enabled: Boolean) {
         val iface = requireNotNull(_interfaces[interfaceName]) {
             "Interface ${interfaceName.canonical} not found on ${id.value}"
         }
         iface.autoMdixEnabled = enabled
+        topology?.renegotiateLinksForInterface(id, interfaceName)
+    }
+
+    fun setInterfaceClockRate(interfaceName: InterfaceName, bps: Long?) {
+        val iface = requireNotNull(_interfaces[interfaceName]) {
+            "Interface ${interfaceName.canonical} not found on ${id.value}"
+        }
+        iface.clockRateBps = bps
         topology?.renegotiateLinksForInterface(id, interfaceName)
     }
 

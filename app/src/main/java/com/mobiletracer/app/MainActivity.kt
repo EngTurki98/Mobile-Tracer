@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.Mail
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Terminal
@@ -57,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,6 +72,10 @@ import com.mobiletracer.app.ui.console.PcDesktopPanel
 import com.mobiletracer.app.ui.dialogs.DeviceLinksDialog
 import com.mobiletracer.app.ui.dialogs.LabStorageDialog
 import com.mobiletracer.app.ui.dialogs.PortPickerDialog
+import com.mobiletracer.app.ui.inspector.PduInspectorDialog
+import com.mobiletracer.app.ui.inspector.ProtocolFilterDialog
+import com.mobiletracer.app.ui.inspector.SimulationControlsBar
+import com.mobiletracer.app.ui.physical.PhysicalRackDialog
 import com.mobiletracer.app.ui.theme.MobileTracerTheme
 import com.mobiletracer.app.viewmodel.DeviceNodeUi
 import com.mobiletracer.app.viewmodel.TopologyViewModel
@@ -76,6 +83,7 @@ import com.mobiletracer.app.viewmodel.WorkspaceTool
 import com.mobiletracer.app.viewmodel.WorkspaceUiState
 import com.mobiletracer.engine.model.DeviceType
 import com.mobiletracer.engine.physical.CableType
+import com.mobiletracer.engine.sim.SimulationModeController
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -119,10 +127,12 @@ private fun MobileTracerWorkspaceScreen(
 ) {
     var showLabDialog by remember { mutableStateOf(false) }
     var showDeviceLinksDialog by remember { mutableStateOf(false) }
+    var showProtocolFilterDialog by remember { mutableStateOf(false) }
 
     val selectedDevice = state.devices.firstOrNull { it.id == state.selectedDeviceId }
     val sheetDevice = state.devices.firstOrNull { it.id == state.openSheetDeviceId }
     val awaitingPortDevice = state.devices.firstOrNull { it.id == state.cableDraft.awaitingPortForDeviceId }
+    val physicalRackDevice = state.devices.firstOrNull { it.id == state.physicalRackDeviceId }
 
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -133,19 +143,35 @@ private fun MobileTracerWorkspaceScreen(
                         Text(
                             text = state.labName,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
+                            fontSize = 15.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "${state.devices.size} dev • ${state.links.size} links • TX ${state.snapshot.totalFramesTransmitted}",
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
+                            fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },
                 actions = {
+                    // Realtime vs Simulation Mode pill button
+                    Surface(
+                        onClick = viewModel::toggleSimulationMode,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (state.isSimulationMode) Color(0xFFD97706) else Color(0xFF059669),
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text(
+                            text = if (state.isSimulationMode) "SIM" else "REAL",
+                            color = Color.White,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
                     IconButton(onClick = viewModel::togglePortLabels) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Label,
@@ -181,7 +207,6 @@ private fun MobileTracerWorkspaceScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Optional Live Status Banner
             if (state.statusBanner != null) {
                 Row(
                     modifier = Modifier
@@ -204,7 +229,24 @@ private fun MobileTracerWorkspaceScreen(
                 }
             }
 
-            // Split-Screen Top Half (or Full Screen when console is closed): 60fps Topology Canvas
+            if (state.isSimulationMode) {
+                SimulationControlsBar(
+                    hops = state.simHops,
+                    activeHop = state.activeSimHop,
+                    activeIndex = state.activeSimIndex,
+                    isAutoPlaying = state.isAutoPlayingSim,
+                    visibleProtocolCount = state.visibleProtocols.size,
+                    totalProtocolCount = SimulationModeController.DEFAULT_PROTOCOLS.size,
+                    onStepBack = viewModel::stepSimulationBackward,
+                    onTogglePlay = viewModel::toggleSimulationAutoPlay,
+                    onStepForward = viewModel::stepSimulationForward,
+                    onOpenFilters = { showProtocolFilterDialog = true },
+                    onInspectActive = { viewModel.openPduInspector(state.activeSimHop) },
+                    onClearTimeline = viewModel::clearSimulationTimeline,
+                    onSelectHop = viewModel::selectSimulationHop
+                )
+            }
+
             val hasConsoleOpen = state.iosTerminal != null || state.pcDesktop != null
             Box(
                 modifier = Modifier
@@ -217,19 +259,21 @@ private fun MobileTracerWorkspaceScreen(
                     selectedDeviceId = state.selectedDeviceId,
                     activeTool = state.activeTool,
                     cableDraft = state.cableDraft,
+                    activeSimHop = if (state.isSimulationMode) state.activeSimHop else null,
                     showPortLabels = state.showPortLabels,
                     snapToGrid = state.snapToGrid,
                     darkMode = state.darkMode,
                     onDeviceTap = viewModel::onDeviceTapped,
+                    onEnvelopeTap = viewModel::openPduInspector,
                     onCanvasBackgroundTap = viewModel::onCanvasBackgroundTapped,
                     onDeviceMoved = viewModel::moveDevice
                 )
 
-                // Floating Selected-Device Quick Action Pill when console is closed
                 if (!hasConsoleOpen && selectedDevice != null) {
                     SelectedDeviceActionBar(
                         device = selectedDevice,
                         onOpenConsole = { viewModel.openDeviceConsole(selectedDevice.id) },
+                        onOpenPhysical = { viewModel.openPhysicalRack(selectedDevice.id) },
                         onTogglePower = { viewModel.toggleDevicePower(selectedDevice.id) },
                         onManageCables = { showDeviceLinksDialog = true },
                         onDelete = { viewModel.deleteDevice(selectedDevice.id) },
@@ -240,7 +284,6 @@ private fun MobileTracerWorkspaceScreen(
                 }
             }
 
-            // Split-Screen Bottom Half: Cisco IOS Terminal OR PC Desktop Tools OR Device/Cable Dock
             if (state.iosTerminal != null && sheetDevice != null) {
                 HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary)
                 IosTerminalPanel(
@@ -322,12 +365,41 @@ private fun MobileTracerWorkspaceScreen(
             onDismiss = { showLabDialog = false }
         )
     }
+
+    if (state.inspectedHop != null) {
+        PduInspectorDialog(
+            hop = state.inspectedHop,
+            onDismiss = viewModel::closePduInspector
+        )
+    }
+
+    if (showProtocolFilterDialog) {
+        ProtocolFilterDialog(
+            visibleProtocols = state.visibleProtocols,
+            onToggleProtocol = viewModel::toggleProtocolFilter,
+            onSelectAll = { viewModel.setAllProtocolsVisible(true) },
+            onClearAll = { viewModel.setAllProtocolsVisible(false) },
+            onDismiss = { showProtocolFilterDialog = false }
+        )
+    }
+
+    if (physicalRackDevice != null) {
+        PhysicalRackDialog(
+            device = physicalRackDevice,
+            swapFeedback = state.hardwareSwapFeedback,
+            onTogglePower = { viewModel.toggleDevicePower(physicalRackDevice.id) },
+            onInstallModule = { slot, mod -> viewModel.installModuleOnDevice(physicalRackDevice.id, slot, mod) },
+            onRemoveModule = { slot -> viewModel.removeModuleFromDevice(physicalRackDevice.id, slot) },
+            onDismiss = viewModel::closePhysicalRack
+        )
+    }
 }
 
 @Composable
 private fun SelectedDeviceActionBar(
     device: DeviceNodeUi,
     onOpenConsole: () -> Unit,
+    onOpenPhysical: () -> Unit,
     onTogglePower: () -> Unit,
     onManageCables: () -> Unit,
     onDelete: () -> Unit,
@@ -341,9 +413,9 @@ private fun SelectedDeviceActionBar(
         tonalElevation = 6.dp
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = device.hostname,
@@ -353,6 +425,9 @@ private fun SelectedDeviceActionBar(
             )
             IconButton(onClick = onOpenConsole) {
                 Icon(Icons.Default.Terminal, contentDescription = "Open CLI or Desktop")
+            }
+            IconButton(onClick = onOpenPhysical) {
+                Icon(Icons.Default.Memory, contentDescription = "Physical Rack View")
             }
             IconButton(onClick = onManageCables) {
                 Icon(Icons.Default.LinkOff, contentDescription = "Manage cables")
@@ -403,6 +478,14 @@ private fun BottomPaletteDock(
                     )
                 }
                 item {
+                    FilterChip(
+                        selected = state.activeTool == WorkspaceTool.SIMPLE_PDU,
+                        onClick = { onSelectTool(WorkspaceTool.SIMPLE_PDU, state.cableDraft.cableType) },
+                        label = { Text("Simple PDU") },
+                        leadingIcon = { Icon(Icons.Default.Mail, null, modifier = Modifier.size(16.dp)) }
+                    )
+                }
+                item {
                     DockAddButton("Router", Icons.Default.Router) { onAddDevice(DeviceType.ROUTER) }
                 }
                 item {
@@ -418,7 +501,8 @@ private fun BottomPaletteDock(
                     "Auto Cable" to CableType.AUTO,
                     "Straight" to CableType.COPPER_STRAIGHT_THROUGH,
                     "Crossover" to CableType.COPPER_CROSSOVER,
-                    "Fiber" to CableType.FIBER
+                    "Fiber" to CableType.FIBER,
+                    "Serial DCE" to CableType.SERIAL_DCE_DTE
                 )
                 items(cables) { (label, cableType) ->
                     val isSelected = state.activeTool == WorkspaceTool.CABLE && state.cableDraft.cableType == cableType
