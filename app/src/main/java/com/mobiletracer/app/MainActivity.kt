@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Mail
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.School
@@ -46,6 +47,8 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -80,6 +83,7 @@ import com.mobiletracer.app.ui.console.PcDesktopPanel
 import com.mobiletracer.app.ui.dialogs.DeviceLinksDialog
 import com.mobiletracer.app.ui.dialogs.LabStorageDialog
 import com.mobiletracer.app.ui.dialogs.PortPickerDialog
+import com.mobiletracer.app.ui.dialogs.WirelessConfigDialog
 import com.mobiletracer.app.ui.inspector.PduInspectorDialog
 import com.mobiletracer.app.ui.inspector.ProtocolFilterDialog
 import com.mobiletracer.app.ui.inspector.SimulationControlsBar
@@ -141,6 +145,7 @@ private fun MobileTracerWorkspaceScreen(
     var showLabGraderDialog by remember { mutableStateOf(false) }
     var showDeviceLinksDialog by remember { mutableStateOf(false) }
     var showProtocolFilterDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     val selectedDevice = state.devices.firstOrNull { it.id == state.selectedDeviceId }
     val sheetDevice = state.devices.firstOrNull { it.id == state.openSheetDeviceId }
@@ -170,11 +175,11 @@ private fun MobileTracerWorkspaceScreen(
                     }
                 },
                 actions = {
-                    // Guided CCNA & CCNP Lab Pack button
+                    // Guided CCNA, CCNP & CCIE Mega-Lab Library button
                     IconButton(onClick = { showGuidedLibraryDialog = true }) {
                         Icon(
                             imageVector = Icons.Default.School,
-                            contentDescription = "Guided CCNA & CCNP Labs",
+                            contentDescription = "Guided CCNA, CCNP & CCIE Labs",
                             tint = if (activeGuidedLab != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -194,31 +199,66 @@ private fun MobileTracerWorkspaceScreen(
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)
                         )
                     }
-                    IconButton(onClick = viewModel::togglePortLabels) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Label,
-                            contentDescription = "Toggle port labels",
-                            tint = if (state.showPortLabels) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(onClick = viewModel::toggleSnapToGrid) {
-                        Icon(
-                            imageVector = Icons.Default.GridOn,
-                            contentDescription = "Toggle snap to grid",
-                            tint = if (state.snapToGrid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
                     IconButton(onClick = { showLabDialog = true }) {
                         Icon(
                             imageVector = Icons.Default.Folder,
                             contentDescription = "Save or load .mtr lab"
                         )
                     }
-                    IconButton(onClick = viewModel::toggleTheme) {
-                        Icon(
-                            imageVector = if (state.darkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
-                            contentDescription = "Toggle dark/light theme"
-                        )
+                    // Compact overflow menu keeps narrow mobile TopAppBars clean & uncrowded
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Workspace display options"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(if (state.showPortLabels) "Hide Port Labels" else "Show Port Labels") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Label,
+                                        contentDescription = null,
+                                        tint = if (state.showPortLabels) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.togglePortLabels()
+                                    showOverflowMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (state.snapToGrid) "Disable Snap-to-Grid" else "Enable Snap-to-Grid") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.GridOn,
+                                        contentDescription = null,
+                                        tint = if (state.snapToGrid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.toggleSnapToGrid()
+                                    showOverflowMenu = false
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (state.darkMode) "Switch to Light Mode" else "Switch to Dark Mode") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (state.darkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    viewModel.toggleTheme()
+                                    showOverflowMenu = false
+                                }
+                            )
+                        }
                     }
                 }
             )
@@ -321,10 +361,19 @@ private fun MobileTracerWorkspaceScreen(
             var viewportCenterY by remember { mutableFloatStateOf(360f) }
 
             val hasConsoleOpen = state.iosTerminal != null || state.pcDesktop != null
+            val canvasWeight = when {
+                !hasConsoleOpen -> 1f
+                state.isTerminalExpanded && state.iosTerminal != null -> 0.14f
+                else -> 0.45f
+            }
+            val consoleWeight = when {
+                state.isTerminalExpanded && state.iosTerminal != null -> 0.86f
+                else -> 0.55f
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(if (hasConsoleOpen) 0.45f else 1f)
+                    .weight(canvasWeight)
             ) {
                 TopologyCanvas(
                     devices = state.devices,
@@ -403,8 +452,15 @@ private fun MobileTracerWorkspaceScreen(
                 IosTerminalPanel(
                     state = state.iosTerminal,
                     poweredOn = sheetDevice.poweredOn,
+                    allDevices = state.devices,
+                    isExpanded = state.isTerminalExpanded,
+                    onToggleExpand = viewModel::toggleTerminalExpanded,
+                    onSwitchDevice = { targetId -> viewModel.openDeviceConsole(targetId) },
                     onInputChanged = { viewModel.updateIosInput(sheetDevice.id, it) },
+                    onInsertToken = { token -> viewModel.insertIosToken(sheetDevice.id, token) },
                     onSubmitCommand = { viewModel.submitIosCommand(sheetDevice.id, it) },
+                    onSubmitBatch = { lines -> viewModel.submitIosBatch(sheetDevice.id, lines) },
+                    onClearOutput = { viewModel.clearIosOutput(sheetDevice.id) },
                     onTab = { viewModel.triggerIosTab(sheetDevice.id) },
                     onHelp = { viewModel.triggerIosHelp(sheetDevice.id, state.iosTerminal.inputBuffer) },
                     onPipe = { viewModel.appendIosPipeChar(sheetDevice.id) },
@@ -416,7 +472,7 @@ private fun MobileTracerWorkspaceScreen(
                     onClose = viewModel::closeDeviceConsole,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(0.55f)
+                        .weight(consoleWeight)
                 )
             } else if (state.pcDesktop != null && sheetDevice != null) {
                 HorizontalDivider(thickness = 2.dp, color = MaterialTheme.colorScheme.primary)
@@ -446,6 +502,17 @@ private fun MobileTracerWorkspaceScreen(
                 )
             }
         }
+    }
+
+    if (state.wirelessPanel != null) {
+        WirelessConfigDialog(
+            state = state.wirelessPanel,
+            onAddWlan = { ssid, pass, mode -> viewModel.addWlanProfile(state.wirelessPanel.deviceId, ssid, pass, mode) },
+            onJoinCapwap = { wlcId, apId -> viewModel.joinApToWlc(wlcId, apId) },
+            onAssociateClient = { apId, clientId, ssid, pass -> viewModel.associateWirelessClient(apId, clientId, ssid, pass) },
+            onDisassociateClient = { apId, clientId -> viewModel.disassociateWirelessClient(apId, clientId) },
+            onDismiss = viewModel::closeWirelessPanel
+        )
     }
 
     if (state.selectedLinkForInspect != null) {
@@ -527,10 +594,12 @@ private fun MobileTracerWorkspaceScreen(
         LabStorageDialog(
             currentLabName = state.labName,
             savedLabs = state.savedLabs,
+            hasAutoSave = state.hasAutoSaveSnapshot,
             onSaveLab = viewModel::saveCurrentLab,
             onLoadLab = viewModel::loadSavedLab,
             onDeleteLab = viewModel::deleteSavedLab,
             onLoadStarter = viewModel::loadStarterTopology,
+            onRestoreAutoSave = viewModel::restoreLastAutoSave,
             onNewEmptyLab = viewModel::createEmptyLab,
             onExportMtr = onExportMtr,
             onImportMtr = onImportMtr,

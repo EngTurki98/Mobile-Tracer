@@ -26,7 +26,9 @@ data class HsrpGroupConfig(
     var activeRouterIp: Ipv4Address? = null,
     var standbyRouterIp: Ipv4Address? = null,
     var peerPriority: Int = -1,
-    var peerIp: Ipv4Address? = null
+    var peerIp: Ipv4Address? = null,
+    var peerLastSeenMs: Long = -1L,
+    val holdTimeMs: Long = 10_000L
 ) {
     /**
      * Exact Cisco HSRP Virtual MAC:
@@ -60,7 +62,9 @@ data class VrrpGroupConfig(
     var state: VrrpState = VrrpState.MASTER,
     var masterIp: Ipv4Address? = null,
     var peerPriority: Int = -1,
-    var peerIp: Ipv4Address? = null
+    var peerIp: Ipv4Address? = null,
+    var peerLastSeenMs: Long = -1L,
+    val masterDownMs: Long = 3_600L
 ) {
     /**
      * Exact RFC 5798 VRRP Virtual MAC: `0000.5e00.01XX`.
@@ -70,8 +74,8 @@ data class VrrpGroupConfig(
 }
 
 /**
- * Genuine First-Hop Redundancy Protocol engine supporting HSRP v1/v2 (with preemption and
- * interface tracking priority decrement) and VRRP.
+ * Genuine First-Hop Redundancy Protocol engine supporting HSRP v1/v2 (with preemption,
+ * interface tracking priority decrement, and 10s holdtime failover) and VRRP (3.6s master-down failover).
  */
 class FhrpEngine(
     private val sendHsrpHello: (InterfaceName, Ipv4Address, HsrpPayload) -> Unit,
@@ -109,13 +113,29 @@ class FhrpEngine(
         return false
     }
 
-    fun broadcastAllHellos(interfaces: Map<InterfaceName, NetworkInterface>) {
+    fun broadcastAllHellos(interfaces: Map<InterfaceName, NetworkInterface>, nowMs: Long = 0L) {
         for (grp in hsrpGroups.values) {
             val iface = interfaces[grp.interfaceName] ?: continue
             val localIp = iface.ipAddress?.address ?: continue
             val vip = grp.virtualIp ?: continue
-            if (!iface.isUpUp) continue
+            if (!iface.isUpUp) {
+                grp.state = HsrpState.INITIAL
+                continue
+            }
+            val prevState = grp.state
+            if (grp.peerIp != null && grp.peerLastSeenMs >= 0L && nowMs > grp.peerLastSeenMs &&
+                (nowMs - grp.peerLastSeenMs) >= grp.holdTimeMs
+            ) {
+                // RFC 2281 Holdtime expired -> dead peer purged, standby promotes to ACTIVE!
+                grp.peerIp = null
+                grp.peerPriority = -1
+                grp.peerLastSeenMs = -1L
+                grp.standbyRouterIp = null
+            }
             evaluateHsrpElection(grp, localIp, interfaces)
+            if (grp.state == HsrpState.ACTIVE && prevState != HsrpState.ACTIVE) {
+                onBecameActive(grp.interfaceName, vip, grp.virtualMac)
+            }
             val mcast = if (grp.version == 2) HSRPV2_MCAST else HSRPV1_MCAST
             sendHsrpHello(
                 grp.interfaceName,
@@ -135,8 +155,22 @@ class FhrpEngine(
             val iface = interfaces[grp.interfaceName] ?: continue
             val localIp = iface.ipAddress?.address ?: continue
             val vip = grp.virtualIp ?: continue
-            if (!iface.isUpUp) continue
+            if (!iface.isUpUp) {
+                grp.state = VrrpState.INIT
+                continue
+            }
+            val prevState = grp.state
+            if (grp.peerIp != null && grp.peerLastSeenMs >= 0L && nowMs > grp.peerLastSeenMs &&
+                (nowMs - grp.peerLastSeenMs) >= grp.masterDownMs
+            ) {
+                grp.peerIp = null
+                grp.peerPriority = -1
+                grp.peerLastSeenMs = -1L
+            }
             evaluateVrrpElection(grp, localIp)
+            if (grp.state == VrrpState.MASTER && prevState != VrrpState.MASTER) {
+                onBecameActive(grp.interfaceName, vip, grp.virtualMac)
+            }
             sendVrrpAdv(
                 grp.interfaceName,
                 VRRP_MCAST,
@@ -153,7 +187,8 @@ class FhrpEngine(
     fun handleIncomingHsrp(
         iface: NetworkInterface,
         payload: HsrpPayload,
-        allInterfaces: Map<InterfaceName, NetworkInterface>
+        allInterfaces: Map<InterfaceName, NetworkInterface>,
+        nowMs: Long = 0L
     ) {
         val localIp = iface.ipAddress?.address ?: return
         if (payload.senderIp == localIp) return
@@ -161,8 +196,17 @@ class FhrpEngine(
         val prevState = grp.state
         val prevPeerPrio = grp.peerPriority
 
-        grp.peerPriority = payload.priority
-        grp.peerIp = payload.senderIp
+        if (payload.state.equals("RESIGN", ignoreCase = true) || payload.priority == 0) {
+            // RFC 2281 Section 5.3.2: Active router resigned -> purge peer and immediately take over!
+            grp.peerPriority = -1
+            grp.peerIp = null
+            grp.peerLastSeenMs = -1L
+            grp.standbyRouterIp = null
+        } else {
+            grp.peerPriority = payload.priority
+            grp.peerIp = payload.senderIp
+            grp.peerLastSeenMs = nowMs
+        }
         evaluateHsrpElection(grp, localIp, allInterfaces)
 
         if (grp.state != prevState || prevPeerPrio != payload.priority) {
@@ -187,13 +231,21 @@ class FhrpEngine(
         }
     }
 
-    fun handleIncomingVrrp(iface: NetworkInterface, packet: VrrpPacket) {
+    fun handleIncomingVrrp(iface: NetworkInterface, packet: VrrpPacket, nowMs: Long = 0L) {
         val localIp = iface.ipAddress?.address ?: return
         if (packet.senderIp == localIp) return
         val grp = vrrpGroups[iface.name to packet.groupId] ?: return
         val prevState = grp.state
-        grp.peerPriority = packet.priority
-        grp.peerIp = packet.senderIp
+        if (packet.priority == 0) {
+            // RFC 5798 Section 6.4.2: Master priority-0 advertisement -> Backup immediately takes over!
+            grp.peerPriority = -1
+            grp.peerIp = null
+            grp.peerLastSeenMs = -1L
+        } else {
+            grp.peerPriority = packet.priority
+            grp.peerIp = packet.senderIp
+            grp.peerLastSeenMs = nowMs
+        }
         evaluateVrrpElection(grp, localIp)
         if (grp.state != prevState) {
             val vip = grp.virtualIp ?: return
@@ -208,8 +260,66 @@ class FhrpEngine(
         }
     }
 
-    fun onTrackedInterfaceStateChanged(allInterfaces: Map<InterfaceName, NetworkInterface>) {
-        broadcastAllHellos(allInterfaces)
+    /**
+     * Transmits RFC 2281 HSRP Resign and RFC 5798 VRRP Priority-0 advertisements right before
+     * an active/master interface is administratively shut down.
+     */
+    fun sendResignForInterface(ifaceName: InterfaceName, allInterfaces: Map<InterfaceName, NetworkInterface>): Boolean {
+        val iface = allInterfaces[ifaceName] ?: return false
+        val localIp = iface.ipAddress?.address ?: return false
+        if (!iface.isUpUp) return false
+        var sent = false
+        for (grp in hsrpGroups.values.filter { it.interfaceName == ifaceName && it.state == HsrpState.ACTIVE }) {
+            val vip = grp.virtualIp ?: continue
+            val mcast = if (grp.version == 2) HSRPV2_MCAST else HSRPV1_MCAST
+            sendHsrpHello(
+                ifaceName,
+                mcast,
+                HsrpPayload(
+                    version = grp.version,
+                    groupId = grp.groupId,
+                    priority = 0,
+                    state = "RESIGN",
+                    virtualIp = vip,
+                    senderIp = localIp,
+                    preempt = grp.preempt
+                )
+            )
+            sent = true
+        }
+        for (grp in vrrpGroups.values.filter { it.interfaceName == ifaceName && it.state == VrrpState.MASTER }) {
+            val vip = grp.virtualIp ?: continue
+            sendVrrpAdv(
+                ifaceName,
+                VRRP_MCAST,
+                VrrpPacket(grp.groupId, priority = 0, virtualIp = vip, senderIp = localIp)
+            )
+            sent = true
+        }
+        return sent
+    }
+
+    fun onInterfaceDown(ifaceName: InterfaceName, allInterfaces: Map<InterfaceName, NetworkInterface>, nowMs: Long = 0L) {
+        for (grp in hsrpGroups.values.filter { it.interfaceName == ifaceName }) {
+            grp.state = HsrpState.INITIAL
+            grp.peerIp = null
+            grp.peerPriority = -1
+            grp.peerLastSeenMs = -1L
+            grp.activeRouterIp = null
+            grp.standbyRouterIp = null
+        }
+        for (grp in vrrpGroups.values.filter { it.interfaceName == ifaceName }) {
+            grp.state = VrrpState.INIT
+            grp.peerIp = null
+            grp.peerPriority = -1
+            grp.peerLastSeenMs = -1L
+            grp.masterIp = null
+        }
+        broadcastAllHellos(allInterfaces, nowMs)
+    }
+
+    fun onTrackedInterfaceStateChanged(allInterfaces: Map<InterfaceName, NetworkInterface>, nowMs: Long = 0L) {
+        broadcastAllHellos(allInterfaces, nowMs)
     }
 
     private fun evaluateHsrpElection(

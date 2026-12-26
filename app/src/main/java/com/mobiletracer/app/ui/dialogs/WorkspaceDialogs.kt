@@ -180,10 +180,12 @@ fun DeviceLinksDialog(
 fun LabStorageDialog(
     currentLabName: String,
     savedLabs: List<SavedLabInfo>,
+    hasAutoSave: Boolean = false,
     onSaveLab: (String) -> Unit,
     onLoadLab: (String) -> Unit,
     onDeleteLab: (String) -> Unit,
     onLoadStarter: () -> Unit,
+    onRestoreAutoSave: () -> Unit = {},
     onNewEmptyLab: (String) -> Unit,
     onExportMtr: () -> Unit,
     onImportMtr: () -> Unit,
@@ -257,6 +259,18 @@ fun LabStorageDialog(
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Import", fontSize = 12.sp)
+                    }
+                }
+
+                if (hasAutoSave) {
+                    OutlinedButton(
+                        onClick = {
+                            onRestoreAutoSave()
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Restore Last Auto-Save Snapshot")
                     }
                 }
 

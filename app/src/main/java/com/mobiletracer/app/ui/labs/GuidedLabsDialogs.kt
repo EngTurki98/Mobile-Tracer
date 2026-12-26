@@ -196,6 +196,7 @@ private fun LabCatalogCard(
         LabTrack.CCNA_200_301 -> Color(0xFF0284C7)
         LabTrack.CCNP_ENCOR -> Color(0xFF7C3AED)
         LabTrack.CCNP_ENARSI -> Color(0xFFD97706)
+        LabTrack.CCIE_MEGA_LAB -> Color(0xFFDC2626)
     }
 
     Surface(

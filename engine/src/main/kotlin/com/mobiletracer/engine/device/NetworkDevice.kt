@@ -63,12 +63,17 @@ abstract class NetworkDevice(
         }
         val wasErrDisabled = iface.errDisableReason != null
         if (iface.adminState == state && !wasErrDisabled) return
+        if (state == AdminState.ADMIN_DOWN && iface.isUpUp) {
+            onBeforeInterfaceShutdown(interfaceName)
+        }
         iface.adminState = state
         if (state == AdminState.UP && wasErrDisabled) {
             iface.errDisableReason = null
         }
         topology?.renegotiateLinksForInterface(id, interfaceName)
     }
+
+    protected open fun onBeforeInterfaceShutdown(interfaceName: InterfaceName) {}
 
     fun shutdownInterface(interfaceName: InterfaceName) =
         setInterfaceAdminState(interfaceName, AdminState.ADMIN_DOWN)

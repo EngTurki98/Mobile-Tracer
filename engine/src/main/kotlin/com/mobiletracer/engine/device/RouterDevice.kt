@@ -303,8 +303,13 @@ open class RouterDevice(
             for (rule in redistributionRules) {
                 val matchingRoutes = activeRib.filter { route ->
                     when (rule.sourceProtocol.lowercase()) {
-                        "ospf" -> route.protocol.name.startsWith("OSPF")
-                        "eigrp" -> route.protocol == RouteProtocol.EIGRP || route.protocol == RouteProtocol.EIGRP_EX
+                        "ospf" -> route.protocol.name.startsWith("OSPF") ||
+                            (route.protocol == RouteProtocol.CONNECTED &&
+                                route.egressInterface?.let { _interfaces[it]?.let { i -> ospfEngine.areaForInterface(i) != null } } == true)
+                        "eigrp" -> route.protocol == RouteProtocol.EIGRP ||
+                            route.protocol == RouteProtocol.EIGRP_EX ||
+                            (route.protocol == RouteProtocol.CONNECTED &&
+                                route.egressInterface?.let { _interfaces[it]?.let { i -> eigrpEngine.isInterfaceEnabled(i) } } == true)
                         "bgp" -> route.protocol == RouteProtocol.EBGP || route.protocol == RouteProtocol.IBGP
                         "static" -> route.protocol == RouteProtocol.STATIC
                         "connected" -> route.protocol == RouteProtocol.CONNECTED
@@ -433,9 +438,10 @@ open class RouterDevice(
 
     fun triggerRoutingConvergence() {
         if (!poweredOn) return
+        val nowMs = engine?.currentTimeMs ?: 0L
         ospfEngine.originateHellosAndRefreshLsa(_interfaces.values)
         eigrpEngine.originateHellosAndUpdates(_interfaces.values)
-        fhrpEngine.broadcastAllHellos(_interfaces)
+        fhrpEngine.broadcastAllHellos(_interfaces, nowMs)
         if (redistributionRules.isNotEmpty()) {
             runRedistribution()
         }
@@ -591,6 +597,12 @@ open class RouterDevice(
         return InterfaceName(subinterface.type, subinterface.slotPort.substringBefore('.'))
     }
 
+    override fun onBeforeInterfaceShutdown(interfaceName: InterfaceName) {
+        if (fhrpEngine.sendResignForInterface(interfaceName, _interfaces)) {
+            engine?.advanceBy(3L)
+        }
+    }
+
     override fun onInterfaceLinkStateChanged(interfaceName: InterfaceName, isNowUp: Boolean) {
         val parent = _interfaces[interfaceName] ?: return
         val prefix = "${interfaceName.slotPort}."
@@ -607,7 +619,7 @@ open class RouterDevice(
             neighborDiscovery.removeInterface(interfaceName)
             ospfEngine.onInterfaceDown(interfaceName, _interfaces.values)
             eigrpEngine.onInterfaceDown(interfaceName, _interfaces.values)
-            fhrpEngine.onTrackedInterfaceStateChanged(_interfaces)
+            fhrpEngine.onInterfaceDown(interfaceName, _interfaces, engine?.currentTimeMs ?: 0L)
         }
     }
 
@@ -1065,13 +1077,13 @@ open class RouterDevice(
                 return
             }
             is VrrpPacket -> {
-                fhrpEngine.handleIncomingVrrp(ingress, p)
+                fhrpEngine.handleIncomingVrrp(ingress, p, engine.currentTimeMs)
                 return
             }
             is UdpPacket -> {
                 when (val app = p.appPayload) {
                     is HsrpPayload -> {
-                        fhrpEngine.handleIncomingHsrp(ingress, app, _interfaces)
+                        fhrpEngine.handleIncomingHsrp(ingress, app, _interfaces, engine.currentTimeMs)
                         return
                     }
                     is DhcpPayload -> {
@@ -1586,7 +1598,7 @@ open class RouterDevice(
             val kind = if (acl.type == com.mobiletracer.engine.l3.AclType.STANDARD) "standard" else "extended"
             builder.appendLine("ip access-list $kind ${acl.name}")
             for (e in acl.entries.sortedBy { it.sequence }) {
-                builder.appendLine(" ${e.formatCiscoLine(acl.type == com.mobiletracer.engine.l3.AclType.STANDARD).trim()}")
+                builder.appendLine(" ${e.formatConfigLine(acl.type == com.mobiletracer.engine.l3.AclType.STANDARD)}")
             }
         }
         // Route-maps

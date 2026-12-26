@@ -21,7 +21,8 @@ import kotlinx.serialization.Serializable
 enum class LabTrack(val displayName: String) {
     CCNA_200_301("CCNA 200-301"),
     CCNP_ENCOR("CCNP ENCOR 350-401"),
-    CCNP_ENARSI("CCNP ENARSI 300-410")
+    CCNP_ENARSI("CCNP ENARSI 300-410"),
+    CCIE_MEGA_LAB("CCIE Mega-Labs")
 }
 
 @Serializable

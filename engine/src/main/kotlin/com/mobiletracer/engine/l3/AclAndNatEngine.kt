@@ -78,6 +78,18 @@ data class AclEntry(
         return "    $sequence $act $protocol $srcStr $dstStr$portStr$matchSuffix"
     }
 
+    /** Clean Cisco IOS `show running-config` ACL statement without sequence numbers or match counters. */
+    fun formatConfigLine(isStandard: Boolean): String {
+        val act = action.name.lowercase()
+        val srcStr = formatAddr(srcIp, srcWildcard)
+        if (isStandard) {
+            return "$act $srcStr"
+        }
+        val dstStr = formatAddr(dstIp, dstWildcard)
+        val portStr = if (dstPortOp != null && dstPort != null) " ${dstPortOp.name.lowercase()} $dstPort" else ""
+        return "$act $protocol $srcStr $dstStr$portStr"
+    }
+
     private fun formatAddr(ip: Ipv4Address, wc: Ipv4Address): String = when {
         wc.rawValue == 0xFFFF_FFFFL -> "any"
         wc.rawValue == 0L -> "host $ip"

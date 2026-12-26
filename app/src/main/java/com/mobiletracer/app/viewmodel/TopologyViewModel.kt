@@ -116,6 +116,20 @@ data class PcDesktopUiState(
     val isCmdRunning: Boolean = false
 )
 
+data class WirelessPanelUiState(
+    val deviceId: DeviceId,
+    val hostname: String,
+    val isWlc: Boolean,
+    val isLightweightMode: Boolean = false,
+    val statusSummary: String = "",
+    val wlans: List<com.mobiletracer.engine.device.WlanProfile> = emptyList(),
+    val availableAps: List<Triple<DeviceId, String, Boolean>> = emptyList(),
+    val availableWlcs: List<Pair<DeviceId, String>> = emptyList(),
+    val associatedClients: List<Pair<DeviceId, String>> = emptyList(),
+    val availableClients: List<Pair<DeviceId, String>> = emptyList(),
+    val feedback: String? = null
+)
+
 enum class WorkspaceTool {
     SELECT_MOVE,
     CABLE,
@@ -126,7 +140,8 @@ data class CableDraftState(
     val cableType: CableType = CableType.AUTO,
     val sourceDeviceId: DeviceId? = null,
     val sourceInterface: InterfaceName? = null,
-    val awaitingPortForDeviceId: DeviceId? = null
+    val awaitingPortForDeviceId: DeviceId? = null,
+    val returnToSelectAfterCable: Boolean = false
 )
 
 data class WorkspaceUiState(
@@ -138,6 +153,7 @@ data class WorkspaceUiState(
     val selectedLinkForInspect: LinkUi? = null,
     val fitTriggerVersion: Int = 0,
     val openSheetDeviceId: DeviceId? = null,
+    val isTerminalExpanded: Boolean = false,
     val activeTool: WorkspaceTool = WorkspaceTool.SELECT_MOVE,
     val cableDraft: CableDraftState = CableDraftState(),
     val pduSourceDeviceId: DeviceId? = null,
@@ -155,7 +171,9 @@ data class WorkspaceUiState(
     val darkMode: Boolean = true,
     val iosTerminal: IosTerminalUiState? = null,
     val pcDesktop: PcDesktopUiState? = null,
+    val wirelessPanel: WirelessPanelUiState? = null,
     val savedLabs: List<SavedLabInfo> = emptyList(),
+    val hasAutoSaveSnapshot: Boolean = false,
     val activeGuidedLabId: String? = null,
     val activeLabGrade: LabGradeReport? = null,
     val labProgressMap: Map<String, LabProgressEntity> = emptyMap(),
@@ -195,6 +213,8 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
+            val autoSnap = labProgressDao.getLatestAutoSnapshot()
+            _uiState.update { it.copy(hasAutoSaveSnapshot = autoSnap != null) }
             labProgressDao.observeAllProgress().collect { list ->
                 _uiState.update { it.copy(labProgressMap = list.associateBy { e -> e.labId }) }
             }
@@ -286,8 +306,36 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                             mtrBase64 = b64
                         )
                     )
+                    _uiState.update { it.copy(hasAutoSaveSnapshot = true) }
                 }
             }
+        }
+    }
+
+    fun restoreLastAutoSave() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = labProgressDao.getLatestAutoSnapshot()
+            if (snap == null) {
+                _uiState.update { it.copy(statusBanner = "No auto-save snapshot available yet.") }
+                return@launch
+            }
+            runCatching {
+                val bytes = Base64.decode(snap.mtrBase64, Base64.DEFAULT)
+                val doc = MtrLabSerializer.decodeFromMtrBytes(bytes)
+                doc to MtrLabSerializer.restoreIntoEngine(doc, initialMode = SimMode.REALTIME)
+            }.fold(
+                onSuccess = { (doc, restored) ->
+                    attachNewEngine(
+                        newEngine = restored,
+                        labName = snap.labName,
+                        banner = "Restored auto-save snapshot '${snap.labName}'",
+                        guidedLabId = snap.labId
+                    )
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(statusBanner = "Failed to restore auto-save: ${err.message}") }
+                }
+            )
         }
     }
 
@@ -354,7 +402,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             attachNewEngine(
                 newEngine = fresh,
                 labName = "Starter Campus LAN",
-                banner = "Loaded Starter Campus LAN — tap the graduation cap icon for 22 CCNA & CCNP Guided Labs!"
+                banner = "Loaded Starter Campus LAN — tap the graduation cap icon for 26 CCNA, CCNP & CCIE Mega-Labs!"
             )
         }
     }
@@ -399,6 +447,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 selectedLinkForInspect = null,
                 fitTriggerVersion = current.fitTriggerVersion + 1,
                 openSheetDeviceId = null,
+                isTerminalExpanded = false,
                 activeTool = WorkspaceTool.SELECT_MOVE,
                 cableDraft = CableDraftState(),
                 pduSourceDeviceId = null,
@@ -412,6 +461,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                 hardwareSwapFeedback = null,
                 iosTerminal = null,
                 pcDesktop = null,
+                wirelessPanel = null,
                 statusBanner = banner
             )
         }
@@ -541,7 +591,10 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 activeTool = WorkspaceTool.CABLE,
-                cableDraft = CableDraftState(cableType = CableType.AUTO)
+                cableDraft = CableDraftState(
+                    cableType = CableType.AUTO,
+                    returnToSelectAfterCable = true
+                )
             )
         }
         handleCableDeviceTap(deviceId)
@@ -752,6 +805,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
             )
             _uiState.update {
                 it.copy(
+                    activeTool = if (draft.returnToSelectAfterCable) WorkspaceTool.SELECT_MOVE else it.activeTool,
                     cableDraft = CableDraftState(cableType = draft.cableType),
                     statusBanner = msg
                 )
@@ -776,6 +830,7 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                         selectedDeviceId = deviceId,
                         openSheetDeviceId = deviceId,
                         pcDesktop = null,
+                        wirelessPanel = null,
                         iosTerminal = IosTerminalUiState(
                             deviceId = deviceId,
                             hostname = device.hostname,
@@ -799,26 +854,24 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
                         selectedDeviceId = deviceId,
                         openSheetDeviceId = deviceId,
                         iosTerminal = null,
+                        wirelessPanel = null,
                         pcDesktop = buildPcDesktopState(device, lines)
                     )
                 }
             }
             is AccessPointDevice -> {
-                val mode = if (device.isLightweightMode) "LWAP (CAPWAP ${if (device.capwapTunnelUp) "UP" else "DOWN"})" else "Autonomous"
-                val ssids = device.wlanProfiles.values.joinToString { it.ssid }.ifEmpty { "none" }
                 _uiState.update {
                     it.copy(
                         selectedDeviceId = deviceId,
-                        statusBanner = "${device.hostname} [$mode] • SSIDs: $ssids • Clients: ${device.associatedClients.size}"
+                        wirelessPanel = buildWirelessPanelState(device)
                     )
                 }
             }
             is WlcDevice -> {
-                val ssids = device.wlans.values.joinToString { it.ssid }.ifEmpty { "none" }
                 _uiState.update {
                     it.copy(
                         selectedDeviceId = deviceId,
-                        statusBanner = "${device.hostname} (WLC) • Joined APs: ${device.joinedAps.size} • WLANs: $ssids"
+                        wirelessPanel = buildWirelessPanelState(device)
                     )
                 }
             }
@@ -827,7 +880,141 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
 
     fun closeDeviceConsole() {
         _uiState.update {
-            it.copy(openSheetDeviceId = null, iosTerminal = null, pcDesktop = null)
+            it.copy(
+                openSheetDeviceId = null,
+                isTerminalExpanded = false,
+                iosTerminal = null,
+                pcDesktop = null
+            )
+        }
+    }
+
+    fun toggleTerminalExpanded() {
+        _uiState.update { it.copy(isTerminalExpanded = !it.isTerminalExpanded) }
+    }
+
+    fun closeWirelessPanel() {
+        _uiState.update { it.copy(wirelessPanel = null) }
+    }
+
+    fun addWlanProfile(deviceId: DeviceId, ssid: String, passphrase: String, mode: com.mobiletracer.engine.device.WirelessSecurityMode) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val dev = engine.topology.getDevice(deviceId) ?: return@withEngineLock
+                when (dev) {
+                    is WlcDevice -> {
+                        val nextId = (dev.wlans.keys.maxOrNull() ?: 0) + 1
+                        dev.addWlan(com.mobiletracer.engine.device.WlanProfile(nextId, ssid, mode, passphrase))
+                        publishTopologyState()
+                        _uiState.update {
+                            it.copy(wirelessPanel = buildWirelessPanelState(dev, "Added & pushed WLAN '$ssid' (${mode.name})"))
+                        }
+                    }
+                    is AccessPointDevice -> {
+                        val nextId = (dev.wlanProfiles.values.maxOfOrNull { it.wlanId } ?: 0) + 1
+                        dev.configureStandaloneWlan(com.mobiletracer.engine.device.WlanProfile(nextId, ssid, mode, passphrase))
+                        publishTopologyState()
+                        _uiState.update {
+                            it.copy(wirelessPanel = buildWirelessPanelState(dev, "Broadcasting SSID '$ssid' (${mode.name})"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun joinApToWlc(wlcId: DeviceId, apId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val wlc = engine.topology.getDevice(wlcId) as? WlcDevice ?: return@withEngineLock
+                val ap = engine.topology.getDevice(apId) as? AccessPointDevice ?: return@withEngineLock
+                val (_, msg) = wlc.joinLightweightAp(ap)
+                publishTopologyState()
+                _uiState.update { state ->
+                    val openId = state.wirelessPanel?.deviceId
+                    val refreshed = when (val openDev = openId?.let { engine.topology.getDevice(it) }) {
+                        is WlcDevice -> buildWirelessPanelState(openDev, msg)
+                        is AccessPointDevice -> buildWirelessPanelState(openDev, msg)
+                        else -> null
+                    }
+                    state.copy(wirelessPanel = refreshed, statusBanner = msg)
+                }
+            }
+        }
+    }
+
+    fun associateWirelessClient(apId: DeviceId, clientId: DeviceId, ssid: String, passphrase: String) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val ap = engine.topology.getDevice(apId) as? AccessPointDevice ?: return@withEngineLock
+                val pc = engine.topology.getDevice(clientId) as? PcDevice ?: return@withEngineLock
+                val (_, msg) = ap.associateClient(pc, ssid, passphrase)
+                publishTopologyState()
+                _uiState.update {
+                    it.copy(wirelessPanel = buildWirelessPanelState(ap, msg), statusBanner = msg)
+                }
+            }
+        }
+    }
+
+    fun disassociateWirelessClient(apId: DeviceId, clientId: DeviceId) {
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val ap = engine.topology.getDevice(apId) as? AccessPointDevice ?: return@withEngineLock
+                ap.disassociateClient(clientId)
+                publishTopologyState()
+                _uiState.update {
+                    it.copy(wirelessPanel = buildWirelessPanelState(ap, "Disassociated ${clientId.value}"))
+                }
+            }
+        }
+    }
+
+    private fun buildWirelessPanelState(device: NetworkDevice, feedback: String? = null): WirelessPanelUiState {
+        return when (device) {
+            is WlcDevice -> {
+                val aps = engine.topology.devices.values
+                    .filterIsInstance<AccessPointDevice>()
+                    .map { Triple(it.id, "${it.hostname} (${it.id.value})", device.joinedAps.containsKey(it.id)) }
+                WirelessPanelUiState(
+                    deviceId = device.id,
+                    hostname = device.hostname,
+                    isWlc = true,
+                    statusSummary = "Joined APs: ${device.joinedAps.size} • WLANs: ${device.wlans.size}",
+                    wlans = device.wlans.values.toList(),
+                    availableAps = aps,
+                    feedback = feedback
+                )
+            }
+            is AccessPointDevice -> {
+                val mode = if (device.isLightweightMode) {
+                    "LWAP • CAPWAP ${if (device.capwapTunnelUp) "UP" else "DOWN"}"
+                } else {
+                    "Standalone AP"
+                }
+                val wlcs = engine.topology.devices.values
+                    .filterIsInstance<WlcDevice>()
+                    .map { it.id to "${it.hostname} (${it.id.value})" }
+                val assocIds = device.associatedClients.keys
+                val assocList = device.associatedClients.values.map { it.clientDeviceId to "${it.clientDeviceId.value} (${it.ssid})" }
+                val availClients = engine.topology.devices.values
+                    .filterIsInstance<PcDevice>()
+                    .filter { it !is ServerDevice && it.id !in assocIds }
+                    .map { it.id to it.hostname }
+                WirelessPanelUiState(
+                    deviceId = device.id,
+                    hostname = device.hostname,
+                    isWlc = false,
+                    isLightweightMode = device.isLightweightMode,
+                    statusSummary = "$mode • Clients: ${device.associatedClients.size}",
+                    wlans = device.wlanProfiles.values.toList(),
+                    availableWlcs = wlcs,
+                    associatedClients = assocList,
+                    availableClients = availClients,
+                    feedback = feedback
+                )
+            }
+            else -> WirelessPanelUiState(device.id, device.hostname, isWlc = false, feedback = feedback)
         }
     }
 
@@ -843,6 +1030,43 @@ class TopologyViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { state ->
             val term = state.iosTerminal?.takeIf { it.deviceId == deviceId } ?: return@update state
             state.copy(iosTerminal = term.copy(inputBuffer = newText))
+        }
+    }
+
+    fun insertIosToken(deviceId: DeviceId, token: String) {
+        val current = iosInputBuffers[deviceId].orEmpty()
+        val updated = if (current.isEmpty() || current.endsWith(" ")) "$current$token" else "$current $token"
+        iosInputBuffers[deviceId] = updated
+        val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return
+        refreshOpenTerminal(device)
+    }
+
+    fun clearIosOutput(deviceId: DeviceId) {
+        iosScrollbacks[deviceId]?.clear()
+        val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return
+        refreshOpenTerminal(device)
+    }
+
+    fun submitIosBatch(deviceId: DeviceId, lines: List<String>) {
+        if (lines.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            engine.withEngineLock {
+                val device = engine.topology.getDevice(deviceId) as? CiscoIosDevice ?: return@withEngineLock
+                val scrollback = iosScrollbacks.getOrPut(deviceId) { mutableListOf() }
+                for (raw in lines) {
+                    val cmd = raw.trimEnd()
+                    val promptBefore = device.cli.prompt
+                    scrollback.add("$promptBefore$cmd")
+                    val result = device.cli.execute(cmd)
+                    if (result.output.isNotEmpty()) {
+                        scrollback.addAll(result.output.lines())
+                    }
+                }
+                trimScrollback(scrollback)
+                iosInputBuffers[deviceId] = ""
+                publishTopologyState()
+                refreshOpenTerminal(device)
+            }
         }
     }
 

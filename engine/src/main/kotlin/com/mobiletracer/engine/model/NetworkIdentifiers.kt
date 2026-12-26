@@ -132,6 +132,9 @@ data class InterfaceName(
 
         fun gigabitEthernet(slot: Int, port: Int): InterfaceName =
             InterfaceName(InterfaceType.GIGABIT_ETHERNET, "$slot/$port")
+
+        fun serial(slot: Int, subslot: Int, port: Int): InterfaceName =
+            InterfaceName(InterfaceType.SERIAL, "$slot/$subslot/$port")
     }
 }
 

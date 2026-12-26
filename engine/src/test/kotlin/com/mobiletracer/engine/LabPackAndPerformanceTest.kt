@@ -38,13 +38,14 @@ class LabPackAndPerformanceTest {
     }
 
     @Test
-    fun `built-in lab catalog contains 22 unique labs spanning CCNA ENCOR and ENARSI`() {
+    fun `built-in lab catalog contains 26 unique labs spanning CCNA ENCOR ENARSI and CCIE Mega-Labs`() {
         val labs = BuiltInLabCatalog.allLabs
-        assertEquals(22, labs.size, "Expected 22 built-in guided labs")
-        assertEquals(22, labs.map { it.id }.distinct().size, "All lab IDs must be unique")
+        assertEquals(26, labs.size, "Expected 26 built-in guided labs")
+        assertEquals(26, labs.map { it.id }.distinct().size, "All lab IDs must be unique")
         assertEquals(12, BuiltInLabCatalog.byTrack(LabTrack.CCNA_200_301).size)
         assertEquals(5, BuiltInLabCatalog.byTrack(LabTrack.CCNP_ENCOR).size)
         assertEquals(5, BuiltInLabCatalog.byTrack(LabTrack.CCNP_ENARSI).size)
+        assertEquals(4, BuiltInLabCatalog.byTrack(LabTrack.CCIE_MEGA_LAB).size)
         for (lab in labs) {
             assertTrue(lab.instructions.isNotEmpty(), "Lab ${lab.id} missing instructions")
             assertTrue(lab.objectives.isNotEmpty(), "Lab ${lab.id} missing objectives")

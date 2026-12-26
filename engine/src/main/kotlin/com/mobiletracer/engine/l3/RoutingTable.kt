@@ -186,14 +186,18 @@ class RoutingTable {
         return chosen
     }
 
-    fun lookupIpv6(dstIp: Ipv6Address, connectedIpv6: List<Ipv6RouteEntry>): Ipv6RouteEntry? {
+    fun lookupIpv6(dstIp: Ipv6Address, connectedIpv6: List<Ipv6RouteEntry>, depth: Int = 0): Ipv6RouteEntry? {
+        if (depth > 4) return null
         val all = connectedIpv6 + staticIpv6Routes + dynamicIpv6Routes
         val matching = all.filter { it.matches(dstIp) }
         if (matching.isEmpty()) return null
         val longest = matching.maxOf { it.prefix.prefixLength }
         val bestLen = matching.filter { it.prefix.prefixLength == longest }
         val bestAd = bestLen.minOf { it.adminDistance }
-        return bestLen.filter { it.adminDistance == bestAd }.minByOrNull { it.metric }
+        val best = bestLen.filter { it.adminDistance == bestAd }.minByOrNull { it.metric } ?: return null
+        if (best.egressInterface != null || best.nextHop == null) return best
+        val resolved = lookupIpv6(best.nextHop, connectedIpv6, depth + 1) ?: return best
+        return best.copy(egressInterface = resolved.egressInterface)
     }
 
     fun formatShowIpRoute(connectedRoutes: List<Ipv4RouteEntry>, vrfName: String = "default"): String = buildString {

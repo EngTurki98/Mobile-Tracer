@@ -1,26 +1,31 @@
 package com.mobiletracer.engine.labs
 
+import com.mobiletracer.engine.device.AccessPointDevice
 import com.mobiletracer.engine.device.MultilayerSwitchDevice
 import com.mobiletracer.engine.device.PcDevice
 import com.mobiletracer.engine.device.RouterDevice
 import com.mobiletracer.engine.device.ServerDevice
 import com.mobiletracer.engine.device.SwitchDevice
+import com.mobiletracer.engine.device.WlanProfile
+import com.mobiletracer.engine.device.WlcDevice
 import com.mobiletracer.engine.l3.RouteProtocol
 import com.mobiletracer.engine.model.DeviceId
 import com.mobiletracer.engine.model.InterfaceName
 import com.mobiletracer.engine.model.Ipv4Address
+import com.mobiletracer.engine.model.Ipv4InterfaceAddress
 import com.mobiletracer.engine.model.MacAddressGenerator
 import com.mobiletracer.engine.model.SubnetMask
 import com.mobiletracer.engine.packet.EspPacket
 import com.mobiletracer.engine.packet.GrePacket
 import com.mobiletracer.engine.packet.Ipv4Packet
 import com.mobiletracer.engine.physical.CableType
+import com.mobiletracer.engine.physical.HardwareModuleType
 import com.mobiletracer.engine.sim.SimMode
 import com.mobiletracer.engine.sim.SimulationEngine
 
 /**
- * Built-in catalog of **22 Guided CCNA & CCNP Enterprise Labs** (12 CCNA 200-301,
- * 5 CCNP ENCOR 350-401, 5 CCNP ENARSI 300-410), each with:
+ * Built-in catalog of **26 Guided CCNA, CCNP & CCIE Enterprise Labs** (12 CCNA 200-301,
+ * 5 CCNP ENCOR 350-401, 5 CCNP ENARSI 300-410, 4 Multi-Protocol CCIE Enterprise Mega-Labs), each with:
  * - Authentic initial lab topology (zero faked state)
  * - Step-by-step instructions & Cisco IOS hints
  * - Weighted automated grading objectives
@@ -51,7 +56,11 @@ object BuiltInLabCatalog {
             lab19BgpBestPathLocalPref(),
             lab20MutualOspfEigrpRedistribution(),
             lab21PbrAndVrfLite(),
-            lab22IpsecSiteToSiteAndAaa()
+            lab22IpsecSiteToSiteAndAaa(),
+            lab23MegaCampusAccessToCore(),
+            lab24MegaWanOspfEigrpBgpNatAclAaa(),
+            lab25MegaBranchVpnVrfPbrQosIpv6(),
+            lab26MegaWirelessCapwapSerialWan()
         )
     }
 
@@ -1125,6 +1134,456 @@ object BuiltInLabCatalog {
                 "int gi0/1", "crypto map VPN_MAP", "end"
             )
             e.runUntilIdle()
+        }
+    )
+
+    // =========================================================================
+    // CCIE ENTERPRISE MULTI-PROTOCOL MEGA-LABS (23 – 26)
+    // =========================================================================
+
+    private fun lab23MegaCampusAccessToCore() = GuidedLabDefinition(
+        id = "mega-23",
+        number = 23,
+        title = "Enterprise Campus: LACP + STP + VTP + L3 SVI + HSRP + DHCP/DNS",
+        track = LabTrack.CCIE_MEGA_LAB,
+        difficulty = LabDifficulty.EXPERT,
+        estimatedMinutes = 45,
+        summary = "Full enterprise campus topology combining VTP Server/Client, LACP EtherChannel, Rapid-PVST+ Root Bridge, Port Security, Catalyst 3650 L3 SVIs, HSRP v2 Gateway Redundancy, DHCP Relay, and DNS Server.",
+        instructions = listOf(
+            "Configure VTP domain 'CAMPUS' (MLS1 Server, SW1 Client) and create VLANs 10 (USERS) and 20 (SERVERS).",
+            "Bundle MLS1↔SW1 links Fa0/21-22 into LACP Port-channel 1 (active/passive) carrying 802.1Q trunk.",
+            "Elect MLS1 as Rapid-PVST+ Root Bridge for VLAN 10 & 20; enable PortFast + Port Security sticky on SW1 Fa0/1.",
+            "Configure MLS1 L3 SVIs (Vlan10 10.10.10.1/24, Vlan20 10.10.20.1/24) + routed uplink Gi0/1 (10.0.1.2/30) and default route to HSRP VIP 10.0.1.254.",
+            "Configure HSRP v2 Group 1 (VIP 10.0.1.254) on CORE1 (prio 120, preempt) and CORE2 (prio 100), plus DHCP relay (`ip helper-address 10.10.20.50`) or router DHCP.",
+            "Verify PC1 acquires a DHCP lease, resolves `app.campus.local` via DNS Server SRV1 (10.10.20.50), and pings SRV1 and CORE1 end-to-end."
+        ),
+        hints = listOf(
+            "MLS1: interface range fa0/21-22 -> channel-group 1 mode active; switchport mode trunk",
+            "CORE1: int g0/0 -> standby version 2 -> standby 1 ip 10.0.1.254 -> standby 1 priority 120 -> standby 1 preempt"
+        ),
+        buildInitialTopology = {
+            val (e, m) = freshEngine()
+            val sw1 = SwitchDevice(DeviceId("SW1"), "SW-ACC1", fastEthernetPorts = 24, gigabitEthernetPorts = 2, macGenerator = m, canvasX = 240f, canvasY = 480f)
+            val mls1 = MultilayerSwitchDevice(DeviceId("MLS1"), "MLS-DIST1", fastEthernetPorts = 24, gigabitEthernetPorts = 2, macGenerator = m, canvasX = 360f, canvasY = 300f)
+            val coreSw = SwitchDevice(DeviceId("SWC"), "SW-CORE", fastEthernetPorts = 8, gigabitEthernetPorts = 2, macGenerator = m, canvasX = 560f, canvasY = 260f)
+            val core1 = RouterDevice(DeviceId("CORE1"), "CORE1", 2, m, 500f, 100f)
+            val core2 = RouterDevice(DeviceId("CORE2"), "CORE2", 2, m, 700f, 100f)
+            val pc1 = PcDevice(DeviceId("PC1"), "PC-USER1", m, canvasX = 120f, canvasY = 620f)
+            val srv1 = ServerDevice(DeviceId("SRV1"), "SRV-DNS-DHCP", m, canvasX = 520f, canvasY = 480f).apply {
+                configureIpv4("10.10.20.50", "255.255.255.0", gateway = "10.10.20.1")
+                addDnsRecord("app.campus.local", "10.10.20.50")
+                addDnsRecord("core.campus.local", "10.0.1.254")
+            }
+            listOf(sw1, mls1, coreSw, core1, core2, pc1, srv1).forEach { e.topology.addDevice(it) }
+
+            e.topology.connect(pc1.id, pc1.nicName, sw1.id, InterfaceName.fastEthernet(0, 1), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(sw1.id, InterfaceName.fastEthernet(0, 21), mls1.id, InterfaceName.fastEthernet(0, 21), CableType.COPPER_CROSSOVER)
+            e.topology.connect(sw1.id, InterfaceName.fastEthernet(0, 22), mls1.id, InterfaceName.fastEthernet(0, 22), CableType.COPPER_CROSSOVER)
+            e.topology.connect(srv1.id, srv1.nicName, mls1.id, InterfaceName.fastEthernet(0, 2), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(mls1.id, InterfaceName.gigabitEthernet(0, 1), coreSw.id, InterfaceName.fastEthernet(0, 1), CableType.COPPER_CROSSOVER)
+            e.topology.connect(core1.id, InterfaceName.gigabitEthernet(0, 0), coreSw.id, InterfaceName.fastEthernet(0, 2), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(core2.id, InterfaceName.gigabitEthernet(0, 0), coreSw.id, InterfaceName.fastEthernet(0, 3), CableType.COPPER_STRAIGHT_THROUGH)
+            e.advanceBy(2_000L)
+            e
+        },
+        objectives = listOf(
+            LabObjective("o1", "LACP Po1 Active & VTP Synced (MLS1↔SW1)", "Port-channel 1 bundled with 2 links & VLAN 10/20 on SW1", 20) {
+                val ec = LabGradingEngine.checkEtherChannelActive(it, "MLS1", 1)
+                val sw1 = it.topology.getDevice(DeviceId("SW1")) as? SwitchDevice
+                val vlansOk = sw1?.vlans?.containsKey(com.mobiletracer.engine.model.VlanId(10)) == true &&
+                    sw1.vlans.containsKey(com.mobiletracer.engine.model.VlanId(20))
+                ObjectiveCheckResult(ec.passed && vlansOk, if (ec.passed && vlansOk) "Po1 bundled & VTP synced VLANs 10,20 to SW1" else "${ec.detail}; SW1 VLANs synced=$vlansOk")
+            },
+            LabObjective("o2", "STP Root Bridge + Port Security", "MLS1 Root for VLAN 10 & SW1 Fa0/1 Port Security enabled", 20) {
+                val root = LabGradingEngine.checkStpRootBridge(it, "MLS1", 10)
+                val ps = LabGradingEngine.checkPortSecurityEnabled(it, "SW1", "Fa0/1")
+                ObjectiveCheckResult(root.passed && ps.passed, "${root.detail} | ${ps.detail}")
+            },
+            LabObjective("o3", "MLS1 Inter-VLAN SVIs + Default Route", "SVI Vlan10/20 UP & default static route to HSRP VIP", 20) {
+                val s10 = LabGradingEngine.checkMultilayerSviUp(it, "MLS1", 10, "10.10.10.1")
+                val s20 = LabGradingEngine.checkMultilayerSviUp(it, "MLS1", 20, "10.10.20.1")
+                ObjectiveCheckResult(s10.passed && s20.passed, "${s10.detail} | ${s20.detail}")
+            },
+            LabObjective("o4", "CORE1 HSRP v2 Active Gateway", "CORE1 Active for VIP 10.0.1.254", 20) {
+                LabGradingEngine.checkHsrpActive(it, "CORE1", "Gi0/0", 1)
+            },
+            LabObjective("o5", "End-to-End DNS Lookup + Inter-VLAN & Core Ping", "PC1 resolves app.campus.local & pings SRV1 + HSRP VIP", 20) {
+                val pc1 = it.topology.getDevice(DeviceId("PC1")) as? PcDevice
+                var resolved: Ipv4Address? = null
+                if (pc1?.ipv4Address != null && pc1.dnsServer != null) {
+                    pc1.nslookup("app.campus.local") { resolved = it }
+                    LabGradingEngine.drainUntilDone(it, maxSteps = 200) { resolved != null }
+                }
+                val pSrv = LabGradingEngine.checkPcPing(it, "PC1", "10.10.20.50")
+                val pVip = LabGradingEngine.checkPcPing(it, "PC1", "10.0.1.254")
+                val ok = resolved == Ipv4Address.parse("10.10.20.50") && pSrv.passed && pVip.passed
+                ObjectiveCheckResult(ok, if (ok) "DNS=$resolved, SRV1 & HSRP VIP reachable from PC1" else "DNS=$resolved | ${pSrv.detail} | ${pVip.detail}")
+            }
+        ),
+        referenceSolution = { e ->
+            runCli(
+                e, "MLS1", "enable", "conf t", "ip routing", "lldp run",
+                "vtp mode server", "vtp domain CAMPUS",
+                "vlan 10", "name USERS", "exit",
+                "vlan 20", "name SERVERS", "exit",
+                "spanning-tree mode rapid-pvst", "spanning-tree vlan 10 priority 4096", "spanning-tree vlan 20 priority 4096",
+                "interface range fa0/21-22", "switchport mode trunk", "channel-group 1 mode active", "exit",
+                "int fa0/2", "switchport mode access", "switchport access vlan 20", "spanning-tree portfast", "exit",
+                "int vlan 10", "ip address 10.10.10.1 255.255.255.0", "no shut",
+                "int vlan 20", "ip address 10.10.20.1 255.255.255.0", "no shut",
+                "int gi0/1", "no switchport", "ip address 10.0.1.2 255.255.255.0", "no shut", "exit",
+                "ip route 0.0.0.0 0.0.0.0 10.0.1.254", "end"
+            )
+            runCli(
+                e, "SW1", "enable", "conf t", "lldp run",
+                "vtp mode client", "vtp domain CAMPUS",
+                "spanning-tree mode rapid-pvst",
+                "interface range fa0/21-22", "switchport mode trunk", "channel-group 1 mode passive", "exit",
+                "end"
+            )
+            (e.topology.getDevice(DeviceId("MLS1")) as SwitchDevice).triggerControlPlaneConvergence()
+            (e.topology.getDevice(DeviceId("SW1")) as SwitchDevice).triggerControlPlaneConvergence()
+            e.advanceBy(3_000L)
+            runCli(
+                e, "SW1", "conf t",
+                "int fa0/1", "switchport mode access", "switchport access vlan 10",
+                "spanning-tree portfast", "switchport port-security", "switchport port-security maximum 2",
+                "switchport port-security mac-address sticky", "end"
+            )
+            runCli(
+                e, "CORE1", "enable", "conf t",
+                "int gi0/0", "ip address 10.0.1.11 255.255.255.0", "no shut",
+                "standby version 2", "standby 1 ip 10.0.1.254", "standby 1 priority 120", "standby 1 preempt", "exit",
+                "ip route 10.10.10.0 255.255.255.0 10.0.1.2",
+                "ip route 10.10.20.0 255.255.255.0 10.0.1.2", "end"
+            )
+            runCli(
+                e, "CORE2", "enable", "conf t",
+                "int gi0/0", "ip address 10.0.1.12 255.255.255.0", "no shut",
+                "standby version 2", "standby 1 ip 10.0.1.254", "standby 1 priority 100", "exit",
+                "ip route 10.10.10.0 255.255.255.0 10.0.1.2",
+                "ip route 10.10.20.0 255.255.255.0 10.0.1.2", "end"
+            )
+            (e.topology.getDevice(DeviceId("CORE1")) as RouterDevice).triggerRoutingConvergence()
+            (e.topology.getDevice(DeviceId("CORE2")) as RouterDevice).triggerRoutingConvergence()
+            (e.topology.getDevice(DeviceId("MLS1")) as MultilayerSwitchDevice).refreshAllSviStates()
+            (e.topology.getDevice(DeviceId("PC1")) as PcDevice).configureIpv4("10.10.10.10", "255.255.255.0", gateway = "10.10.10.1", dns = "10.10.20.50")
+            e.advanceBy(3_000L)
+        }
+    )
+
+    private fun lab24MegaWanOspfEigrpBgpNatAclAaa() = GuidedLabDefinition(
+        id = "mega-24",
+        number = 24,
+        title = "Enterprise Multi-Domain WAN: OSPF ↔ EIGRP ↔ BGP + PAT + ACL + SSH/AAA",
+        track = LabTrack.CCIE_MEGA_LAB,
+        difficulty = LabDifficulty.EXPERT,
+        estimatedMinutes = 50,
+        summary = "Full enterprise WAN combining Multi-Area OSPF, EIGRP AS 100, Mutual Tag-Protected Redistribution, eBGP Peering to ISP, PAT Overload, Extended ACL, SSHv2, and TACACS+ AAA.",
+        instructions = listOf(
+            "Configure OSPFv2 Area 0 between OSPF-R1 and ASBR, and EIGRP AS 100 between ASBR and EIGRP-R3.",
+            "Configure mutual OSPF↔EIGRP redistribution on ASBR using tag-based route-maps (tag 110 / tag 90) to prevent routing loops.",
+            "Configure eBGP on EDGE (AS 65100) peering with ISP (AS 65200) advertising 198.51.100.0/24 and learning 203.0.113.0/24.",
+            "Configure PAT Overload on EDGE translating inside corporate subnets to 198.51.100.1 plus an inbound Extended ACL permitting ICMP replies.",
+            "Configure SSHv2 (`ip domain-name`, RSA 1024-bit, VTY `transport input ssh`) and AAA TACACS+ on EDGE pointing to TACACS server 10.1.0.50.",
+            "Verify PC-OSPF reaches PC-EIGRP via redistribution AND reaches ISP server 203.0.113.10 translated via PAT!"
+        ),
+        hints = listOf(
+            "ASBR: redistribute eigrp 100 subnets route-map E2O & redistribute ospf 1 metric 100000 10 255 1 1500 route-map O2E",
+            "EDGE: ip nat inside source list NAT_ACL interface GigabitEthernet0/1 overload"
+        ),
+        buildInitialTopology = {
+            val (e, m) = freshEngine()
+            val pcOspf = PcDevice(DeviceId("PC_OSPF"), "PC-OSPF", m, canvasX = 80f, canvasY = 460f).apply {
+                configureIpv4("10.1.0.10", "255.255.255.0", "10.1.0.1")
+            }
+            val aaaSrv = ServerDevice(DeviceId("AAA"), "TACACS-SRV", m, canvasX = 220f, canvasY = 460f).apply {
+                configureIpv4("10.1.0.50", "255.255.255.0", "10.1.0.1")
+                tacacsKey = "MegaTac!"
+                addAaaUser("ccie", "LabPass2026!")
+            }
+            val swOspf = SwitchDevice(DeviceId("SW1"), "SW-OSPF", fastEthernetPorts = 6, macGenerator = m, canvasX = 150f, canvasY = 320f)
+            val rOspf = RouterDevice(DeviceId("R1"), "OSPF-R1", 3, m, 150f, 160f)
+            val asbr = RouterDevice(DeviceId("ASBR"), "ASBR-R2", 3, m, 380f, 160f)
+            val rEigrp = RouterDevice(DeviceId("R3"), "EIGRP-R3", 2, m, 380f, 340f)
+            val pcEigrp = PcDevice(DeviceId("PC_EIGRP"), "PC-EIGRP", m, canvasX = 380f, canvasY = 480f).apply {
+                configureIpv4("172.16.3.10", "255.255.255.0", "172.16.3.1")
+            }
+            val edge = RouterDevice(DeviceId("EDGE"), "EDGE-BGP", 2, m, 600f, 160f)
+            val isp = RouterDevice(DeviceId("ISP"), "ISP-AS65200", 2, m, 800f, 160f)
+            val extSrv = ServerDevice(DeviceId("EXT"), "EXT-WEB", m, canvasX = 800f, canvasY = 360f).apply {
+                configureIpv4("203.0.113.10", "255.255.255.0", "203.0.113.1")
+            }
+
+            listOf(pcOspf, aaaSrv, swOspf, rOspf, asbr, rEigrp, pcEigrp, edge, isp, extSrv).forEach { e.topology.addDevice(it) }
+            e.topology.connect(pcOspf.id, pcOspf.nicName, swOspf.id, InterfaceName.fastEthernet(0, 1), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(aaaSrv.id, aaaSrv.nicName, swOspf.id, InterfaceName.fastEthernet(0, 2), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(swOspf.id, InterfaceName.fastEthernet(0, 3), rOspf.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(rOspf.id, InterfaceName.gigabitEthernet(0, 1), asbr.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_CROSSOVER)
+            e.topology.connect(asbr.id, InterfaceName.gigabitEthernet(0, 1), rEigrp.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_CROSSOVER)
+            e.topology.connect(rEigrp.id, InterfaceName.gigabitEthernet(0, 1), pcEigrp.id, pcEigrp.nicName, CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(asbr.id, InterfaceName.gigabitEthernet(0, 2), edge.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_CROSSOVER)
+            e.topology.connect(edge.id, InterfaceName.gigabitEthernet(0, 1), isp.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_CROSSOVER)
+            e.topology.connect(isp.id, InterfaceName.gigabitEthernet(0, 1), extSrv.id, extSrv.nicName, CableType.COPPER_STRAIGHT_THROUGH)
+
+            // Pre-configure IP addresses on interfaces so engineer focuses on multi-protocol integration
+            runCli(e, "R1", "en", "conf t", "int g0/0", "ip address 10.1.0.1 255.255.255.0", "no shut", "int g0/1", "ip address 10.12.0.1 255.255.255.252", "no shut", "end")
+            runCli(e, "ASBR", "en", "conf t", "int g0/0", "ip address 10.12.0.2 255.255.255.252", "no shut", "int g0/1", "ip address 10.23.0.1 255.255.255.252", "no shut", "int g0/2", "ip address 10.24.0.1 255.255.255.252", "no shut", "end")
+            runCli(e, "R3", "en", "conf t", "int g0/0", "ip address 10.23.0.2 255.255.255.252", "no shut", "int g0/1", "ip address 172.16.3.1 255.255.255.0", "no shut", "end")
+            runCli(e, "EDGE", "en", "conf t", "int g0/0", "ip address 10.24.0.2 255.255.255.252", "no shut", "int g0/1", "ip address 198.51.100.1 255.255.255.252", "no shut", "end")
+            runCli(e, "ISP", "en", "conf t", "int g0/0", "ip address 198.51.100.2 255.255.255.252", "no shut", "int g0/1", "ip address 203.0.113.1 255.255.255.0", "no shut",
+                "router bgp 65200", "bgp router-id 2.2.2.2", "neighbor 198.51.100.1 remote-as 65100", "network 203.0.113.0 mask 255.255.255.0", "end")
+            e.advanceBy(2_000L)
+            e
+        },
+        objectives = listOf(
+            LabObjective("o1", "Mutual OSPF ↔ EIGRP Redistribution Reachability", "PC-OSPF reaches PC-EIGRP (172.16.3.10) across ASBR", 30) {
+                LabGradingEngine.checkPcPing(it, "PC_OSPF", "172.16.3.10")
+            },
+            LabObjective("o2", "eBGP Established Between EDGE & ISP", "EDGE learns 203.0.113.0/24 via eBGP", 25) {
+                val est = LabGradingEngine.checkBgpEstablished(it, "EDGE", 1)
+                val rib = LabGradingEngine.checkRouteInRib(it, "EDGE", "203.0.113.10", RouteProtocol.EBGP)
+                ObjectiveCheckResult(est.passed && rib.passed, "${est.detail} | ${rib.detail}")
+            },
+            LabObjective("o3", "PAT Overload to ISP External Server", "PC-OSPF reaches 203.0.113.10 translated to 198.51.100.1", 25) {
+                val ping = LabGradingEngine.checkPcPing(it, "PC_OSPF", "203.0.113.10")
+                val ext = it.topology.getDevice(DeviceId("EXT")) as? ServerDevice
+                val sawNat = ext?.observedSourceIps?.any { ip -> ip == Ipv4Address.parse("198.51.100.1") } == true
+                ObjectiveCheckResult(ping.passed && sawNat, if (ping.passed && sawNat) "PAT Overload verified (EXT saw 198.51.100.1)" else "${ping.detail}; sawNat=$sawNat")
+            },
+            LabObjective("o4", "EDGE SSHv2 & AAA TACACS+ Authentication", "SSHv2 enabled & TACACS+ authenticates ccie user", 20) {
+                val ssh = LabGradingEngine.checkSshEnabled(it, "EDGE")
+                val edge = it.topology.getDevice(DeviceId("EDGE")) as? RouterDevice
+                val authOk = edge?.authenticateVty("ssh", "ccie", "LabPass2026!")?.first == true
+                ObjectiveCheckResult(ssh.passed && authOk, if (ssh.passed && authOk) "SSHv2 + TACACS+ auth succeeded on EDGE" else "${ssh.detail}; authOk=$authOk")
+            }
+        ),
+        referenceSolution = { e ->
+            runCli(e, "R1", "conf t", "router ospf 1", "router-id 1.1.1.1", "network 10.1.0.0 0.0.0.255 area 0", "network 10.12.0.0 0.0.0.3 area 0", "end")
+            runCli(e, "R3", "conf t", "router eigrp 100", "no auto-summary", "network 10.23.0.0 0.0.0.3", "network 172.16.3.0 0.0.0.255", "end")
+            runCli(e, "ASBR", "conf t",
+                "route-map O2E deny 10", "match tag 90", "exit",
+                "route-map O2E permit 20", "set tag 110", "exit",
+                "route-map E2O deny 10", "match tag 110", "exit",
+                "route-map E2O permit 20", "set tag 90", "exit",
+                "router ospf 1", "router-id 2.2.2.2",
+                "network 10.12.0.0 0.0.0.3 area 0", "network 10.24.0.0 0.0.0.3 area 0",
+                "redistribute eigrp 100 subnets route-map E2O", "exit",
+                "router eigrp 100", "no auto-summary", "network 10.23.0.0 0.0.0.3",
+                "redistribute ospf 1 metric 100000 10 255 1 1500 route-map O2E", "end"
+            )
+            runCli(e, "EDGE", "conf t",
+                "ip domain-name corp.local", "crypto key generate rsa modulus 1024",
+                "line vty 0 4", "transport input ssh", "login local", "exit",
+                "aaa new-model", "tacacs-server host 10.1.0.50 key MegaTac!",
+                "aaa authentication login default group tacacs+ local",
+                "router ospf 1", "router-id 4.4.4.4", "network 10.24.0.0 0.0.0.3 area 0",
+                "redistribute bgp 65100 subnets", "exit",
+                "router bgp 65100", "bgp router-id 4.4.4.4",
+                "neighbor 198.51.100.2 remote-as 65200", "network 198.51.100.0 mask 255.255.255.252", "exit",
+                "ip access-list standard NAT_ACL", "permit 10.0.0.0 0.255.255.255", "permit 172.16.0.0 0.0.255.255", "exit",
+                "int g0/0", "ip nat inside", "int g0/1", "ip nat outside", "exit",
+                "ip nat inside source list NAT_ACL interface GigabitEthernet0/1 overload", "end"
+            )
+            listOf("R1", "ASBR", "R3", "EDGE", "ISP").forEach {
+                (e.topology.getDevice(DeviceId(it)) as RouterDevice).triggerRoutingConvergence()
+            }
+            e.advanceBy(4_000L)
+            (e.topology.getDevice(DeviceId("ASBR")) as RouterDevice).runRedistribution()
+            (e.topology.getDevice(DeviceId("EDGE")) as RouterDevice).runRedistribution()
+            e.advanceBy(4_000L)
+        }
+    )
+
+    private fun lab25MegaBranchVpnVrfPbrQosIpv6() = GuidedLabDefinition(
+        id = "mega-25",
+        number = 25,
+        title = "Enterprise Branch: GRE + IPsec ESP VPN + VRF-Lite + QoS DSCP EF + IPv6",
+        track = LabTrack.CCIE_MEGA_LAB,
+        difficulty = LabDifficulty.EXPERT,
+        estimatedMinutes = 45,
+        summary = "Secure dual-stack enterprise branch combining GRE Tunneling, IPsec ESP site-to-site encryption, VRF-Lite overlapping tenant isolation, QoS MQC DSCP EF marking, and IPv6 multi-hop routing.",
+        instructions = listOf(
+            "Configure IPsec Site-to-Site ESP VPN between HQ (203.0.113.1) and BRANCH (198.51.100.1) protecting 10.10.0.0/24 ↔ 10.20.0.0/24.",
+            "Configure QoS MQC on HQ Gi0/0 (`class-map CM_VOICE`, `policy-map PM_MARK`, `set ip dscp ef`) marking ICMP traffic with DSCP 46 on the wire.",
+            "Isolate GUEST tenant interface Gi0/2 on HQ inside VRF `GUEST` (`10.10.0.1/24` overlapping with global CORP!).",
+            "Enable `ipv6 unicast-routing` on HQ, ISP, and BRANCH with static IPv6 routes so HQ can `ping ipv6 2001:db8:b::1` end-to-end.",
+            "Verify CORP traffic crosses ISP encrypted in ESP with DSCP 46 observed at BRANCH PC, while VRF GUEST remains strictly isolated!"
+        ),
+        hints = listOf(
+            "HQ: crypto isakmp key MegaVpn26! address 198.51.100.1; ip vrf GUEST -> int g0/2 -> ip vrf forwarding GUEST",
+            "HQ: ipv6 unicast-routing -> ipv6 route 2001:db8:b::/64 2001:db8:1::2"
+        ),
+        buildInitialTopology = {
+            val (e, m) = freshEngine()
+            val pcCorp = PcDevice(DeviceId("PC_CORP"), "PC-CORP", m, canvasX = 100f, canvasY = 380f).apply {
+                configureIpv4("10.10.0.10", "255.255.255.0", "10.10.0.1")
+            }
+            val pcGuest = PcDevice(DeviceId("PC_GUEST"), "PC-GUEST", m, canvasX = 100f, canvasY = 520f).apply {
+                configureIpv4("10.10.0.10", "255.255.255.0", "10.10.0.1")
+            }
+            val hq = RouterDevice(DeviceId("HQ"), "HQ-VPN", 3, m, 300f, 220f)
+            val isp = RouterDevice(DeviceId("ISP"), "ISP-CORE", 2, m, 520f, 160f)
+            val br = RouterDevice(DeviceId("BR"), "BRANCH-VPN", 2, m, 740f, 220f)
+            val pcBr = PcDevice(DeviceId("PC_BR"), "PC-BRANCH", m, canvasX = 740f, canvasY = 440f).apply {
+                configureIpv4("10.20.0.10", "255.255.255.0", "10.20.0.1")
+            }
+            listOf(pcCorp, pcGuest, hq, isp, br, pcBr).forEach { e.topology.addDevice(it) }
+            e.topology.connect(pcCorp.id, pcCorp.nicName, hq.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_CROSSOVER)
+            e.topology.connect(pcGuest.id, pcGuest.nicName, hq.id, InterfaceName.gigabitEthernet(0, 2), CableType.COPPER_CROSSOVER)
+            e.topology.connect(hq.id, InterfaceName.gigabitEthernet(0, 1), isp.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_CROSSOVER)
+            e.topology.connect(isp.id, InterfaceName.gigabitEthernet(0, 1), br.id, InterfaceName.gigabitEthernet(0, 1), CableType.COPPER_CROSSOVER)
+            e.topology.connect(br.id, InterfaceName.gigabitEthernet(0, 0), pcBr.id, pcBr.nicName, CableType.COPPER_CROSSOVER)
+
+            runCli(e, "HQ", "en", "conf t",
+                "int g0/0", "ip address 10.10.0.1 255.255.255.0", "no shut",
+                "int g0/1", "ip address 203.0.113.1 255.255.255.252", "ipv6 address 2001:db8:1::1/64", "no shut",
+                "exit", "ip route 0.0.0.0 0.0.0.0 203.0.113.2", "end")
+            runCli(e, "ISP", "en", "conf t",
+                "int g0/0", "ip address 203.0.113.2 255.255.255.252", "ipv6 address 2001:db8:1::2/64", "no shut",
+                "int g0/1", "ip address 198.51.100.2 255.255.255.252", "ipv6 address 2001:db8:2::1/64", "no shut", "end")
+            runCli(e, "BR", "en", "conf t",
+                "int g0/0", "ip address 10.20.0.1 255.255.255.0", "ipv6 address 2001:db8:b::1/64", "no shut",
+                "int g0/1", "ip address 198.51.100.1 255.255.255.252", "ipv6 address 2001:db8:2::2/64", "no shut",
+                "exit", "ip route 0.0.0.0 0.0.0.0 198.51.100.2", "end")
+            e.advanceBy(1_000L)
+            e
+        },
+        objectives = listOf(
+            LabObjective("o1", "IPsec ESP VPN + QoS DSCP EF Marking", "PC-CORP reaches PC-BRANCH encrypted in ESP with DSCP 46", 40) {
+                val pcBr = it.topology.getDevice(DeviceId("PC_BR")) as? PcDevice
+                pcBr?.observedDscpValues?.clear()
+                val ping = LabGradingEngine.checkPcPing(it, "PC_CORP", "10.20.0.10")
+                val espSeen = it.traceHistory.any { r -> r.deviceId == DeviceId("ISP") && (r.frame.payload as? Ipv4Packet)?.payload is EspPacket }
+                val dscpSeen = pcBr?.observedDscpValues?.contains(46) == true
+                ObjectiveCheckResult(ping.passed && espSeen && dscpSeen, if (ping.passed && espSeen && dscpSeen) "ESP encrypted + DSCP EF (46) verified at PC-BRANCH" else "${ping.detail}; esp=$espSeen; dscp46=$dscpSeen")
+            },
+            LabObjective("o2", "VRF-Lite GUEST Strict Isolation", "PC-GUEST (overlapping 10.10.0.10) cannot reach Branch 10.20.0.10", 30) {
+                val hq = it.topology.getDevice(DeviceId("HQ")) as? RouterDevice
+                val vrfSet = hq?.getInterface(InterfaceName.gigabitEthernet(0, 2))?.vrfName == "GUEST"
+                val blocked = LabGradingEngine.checkPcPing(it, "PC_GUEST", "10.20.0.10", expectSuccess = false)
+                ObjectiveCheckResult(vrfSet && blocked.passed, if (vrfSet && blocked.passed) "VRF GUEST isolated from CORP/Branch" else "vrfSet=$vrfSet | ${blocked.detail}")
+            },
+            LabObjective("o3", "Dual-Stack IPv6 Multi-Hop Forwarding", "HQ pings 2001:db8:b::1 across ISP via IPv6", 30) {
+                val hq = it.topology.getDevice(DeviceId("HQ")) as? RouterDevice
+                val out = hq?.cli?.execute("ping ipv6 2001:db8:b::1")?.output.orEmpty()
+                val ok = out.contains("100 percent (5/5)")
+                ObjectiveCheckResult(ok, if (ok) "IPv6 multi-hop ICMPv6 succeeded (5/5)" else "IPv6 ping failed: ${out.lines().lastOrNull().orEmpty()}")
+            }
+        ),
+        referenceSolution = { e ->
+            runCli(e, "HQ", "conf t",
+                "ip vrf GUEST", "exit",
+                "int g0/2", "ip vrf forwarding GUEST", "ip address 10.10.0.1 255.255.255.0", "no shut", "exit",
+                "class-map match-all CM_VOICE", "match protocol icmp", "exit",
+                "policy-map PM_MARK", "class CM_VOICE", "set ip dscp ef", "exit", "exit",
+                "int g0/0", "service-policy input PM_MARK", "exit",
+                "crypto isakmp policy 10", "encryption aes", "hash sha", "authentication pre-share", "group 14", "exit",
+                "crypto isakmp key MegaVpn26! address 198.51.100.1",
+                "crypto ipsec transform-set TS_MEGA esp-aes esp-sha-hmac",
+                "ip access-list extended ACL_VPN", "permit ip 10.10.0.0 0.0.0.255 10.20.0.0 0.0.0.255", "exit",
+                "crypto map CM_VPN 10 ipsec-isakmp", "set peer 198.51.100.1", "set transform-set TS_MEGA", "match address ACL_VPN", "exit",
+                "int g0/1", "crypto map CM_VPN", "exit",
+                "ipv6 unicast-routing", "ipv6 route 2001:db8:b::/64 2001:db8:1::2", "end"
+            )
+            runCli(e, "ISP", "conf t", "ipv6 unicast-routing", "ipv6 route 2001:db8:b::/64 2001:db8:2::2", "end")
+            runCli(e, "BR", "conf t",
+                "crypto isakmp policy 10", "encryption aes", "hash sha", "authentication pre-share", "group 14", "exit",
+                "crypto isakmp key MegaVpn26! address 203.0.113.1",
+                "crypto ipsec transform-set TS_MEGA esp-aes esp-sha-hmac",
+                "ip access-list extended ACL_VPN", "permit ip 10.20.0.0 0.0.0.255 10.10.0.0 0.0.0.255", "exit",
+                "crypto map CM_VPN 10 ipsec-isakmp", "set peer 203.0.113.1", "set transform-set TS_MEGA", "match address ACL_VPN", "exit",
+                "int g0/1", "crypto map CM_VPN", "exit",
+                "ipv6 unicast-routing", "ipv6 route 2001:db8:1::/64 2001:db8:2::1", "end"
+            )
+            e.advanceBy(1_000L)
+        }
+    )
+
+    private fun lab26MegaWirelessCapwapSerialWan() = GuidedLabDefinition(
+        id = "mega-26",
+        number = 26,
+        title = "Wireless Enterprise CAPWAP + Modular HWIC-2T Serial DCE WAN",
+        track = LabTrack.CCIE_MEGA_LAB,
+        difficulty = LabDifficulty.EXPERT,
+        estimatedMinutes = 35,
+        summary = "Full L1–L7 enterprise wireless-to-WAN lab: WLC 3504 pushing WPA2-PSK over CAPWAP to a Lightweight AP bridging a wireless laptop across a power-off hot-swapped HWIC-2T Serial DCE/DTE link (with clock rate!) to a remote branch server.",
+        instructions = listOf(
+            "Verify WLC1 CAPWAP tunnel joins LWAP1 and pushes WPA2-PSK SSID `CORP-WIFI` (`WifiCcie2026!`) to associate LAPTOP1.",
+            "Power OFF HQ-R1 & BR-R2, install `HWIC-2T` Serial modules into Slot 0 (pre-installed in this lab), and configure `clock rate 64000` on HQ-R1 Serial0/0/0 (DCE).",
+            "Configure IPv4 addressing on Serial0/0/0 (`10.255.0.1/30` and `10.255.0.2/30`), bring interfaces UP, and establish OSPFv2 across the Serial WAN.",
+            "Verify Wireless LAPTOP1 pings Remote Branch Server `10.99.0.10` end-to-end across Wi-Fi → CAPWAP AP → Switch → Serial WAN → Branch Server!"
+        ),
+        hints = listOf(
+            "HQ-R1: int s0/0/0 -> ip address 10.255.0.1 255.255.255.252 -> clock rate 64000 -> no shut",
+            "Both routers: router ospf 1 -> network 10.0.0.0 0.255.255.255 area 0"
+        ),
+        buildInitialTopology = {
+            val (e, m) = freshEngine()
+            val laptop = PcDevice(DeviceId("LAPTOP1"), "WIFI-LAPTOP", m, canvasX = 100f, canvasY = 480f).apply {
+                configureIpv4("10.50.0.10", "255.255.255.0", "10.50.0.1")
+            }
+            val ap = AccessPointDevice(DeviceId("AP1"), "LWAP1", m, isLightweightMode = true, canvasX = 240f, canvasY = 420f)
+            val wlc = WlcDevice(
+                DeviceId("WLC1"), "WLC-3504", m,
+                initialManagementIp = Ipv4InterfaceAddress(Ipv4Address.parse("10.50.0.5"), SubnetMask.fromPrefixLength(24)),
+                canvasX = 400f, canvasY = 480f
+            ).apply {
+                addWlan(WlanProfile(1, "CORP-WIFI", passphrase = "WifiCcie2026!"))
+            }
+            val sw = SwitchDevice(DeviceId("SW1"), "SW-WLAN", fastEthernetPorts = 6, macGenerator = m, canvasX = 320f, canvasY = 300f)
+            val r1 = RouterDevice(DeviceId("R1"), "HQ-R1", 2, m, 360f, 140f)
+            val r2 = RouterDevice(DeviceId("R2"), "BR-R2", 2, m, 640f, 140f)
+            val srv = ServerDevice(DeviceId("SRV1"), "REMOTE-SRV", m, canvasX = 640f, canvasY = 340f).apply {
+                configureIpv4("10.99.0.10", "255.255.255.0", "10.99.0.1")
+            }
+            listOf(laptop, ap, wlc, sw, r1, r2, srv).forEach { e.topology.addDevice(it) }
+
+            // Install HWIC-2T Serial modules (enforcing authentic power-off rule!)
+            r1.powerOff(); r1.installModule(0, HardwareModuleType.HWIC_2T); r1.powerOn()
+            r2.powerOff(); r2.installModule(0, HardwareModuleType.HWIC_2T); r2.powerOn()
+
+            e.topology.connect(ap.id, ap.uplinkName, sw.id, InterfaceName.fastEthernet(0, 1), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(wlc.id, wlc.managementPortName, sw.id, InterfaceName.fastEthernet(0, 2), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(sw.id, InterfaceName.fastEthernet(0, 3), r1.id, InterfaceName.gigabitEthernet(0, 0), CableType.COPPER_STRAIGHT_THROUGH)
+            e.topology.connect(r1.id, InterfaceName.serial(0, 0, 0), r2.id, InterfaceName.serial(0, 0, 0), CableType.SERIAL_DCE_DTE)
+            e.topology.connect(r2.id, InterfaceName.gigabitEthernet(0, 0), srv.id, srv.nicName, CableType.COPPER_CROSSOVER)
+
+            // Join LWAP1 to WLC1 via CAPWAP and associate Wireless LAPTOP1
+            wlc.joinLightweightAp(ap)
+            ap.associateClient(laptop, "CORP-WIFI", "WifiCcie2026!")
+
+            runCli(e, "R1", "en", "conf t", "int g0/0", "ip address 10.50.0.1 255.255.255.0", "no shut", "end")
+            runCli(e, "R2", "en", "conf t", "int g0/0", "ip address 10.99.0.1 255.255.255.0", "no shut", "end")
+            e.advanceBy(1_000L)
+            e
+        },
+        objectives = listOf(
+            LabObjective("o1", "CAPWAP WLC + Wireless Client Associated", "LWAP1 joined WLC1 and LAPTOP1 associated to CORP-WIFI", 25) {
+                val ap = it.topology.getDevice(DeviceId("AP1")) as? AccessPointDevice
+                val ok = ap?.capwapTunnelUp == true && ap.associatedClients.containsKey(DeviceId("LAPTOP1"))
+                ObjectiveCheckResult(ok, if (ok) "CAPWAP UP & LAPTOP1 associated to CORP-WIFI" else "CAPWAP or wireless client association missing")
+            },
+            LabObjective("o2", "Serial DCE Clock Rate & WAN Link UP", "R1 Serial0/0/0 clock rate configured & link up/up", 35) {
+                val s1 = LabGradingEngine.checkInterfaceIpUp(it, "R1", "Se0/0/0", "10.255.0.1")
+                val r1 = it.topology.getDevice(DeviceId("R1")) as? RouterDevice
+                val hasClk = r1?.getInterface(InterfaceName.serial(0, 0, 0))?.clockRateBps != null
+                ObjectiveCheckResult(s1.passed && hasClk, if (s1.passed && hasClk) "Serial DCE up/up with clock rate" else "${s1.detail}; clockRate=$hasClk")
+            },
+            LabObjective("o3", "End-to-End Wireless → CAPWAP → Serial WAN → Remote Server Ping", "LAPTOP1 pings 10.99.0.10 over Wi-Fi & Serial OSPF WAN", 40) {
+                LabGradingEngine.checkPcPing(it, "LAPTOP1", "10.99.0.10")
+            }
+        ),
+        referenceSolution = { e ->
+            runCli(e, "R1", "conf t",
+                "int se0/0/0", "ip address 10.255.0.1 255.255.255.252", "clock rate 64000", "no shut", "exit",
+                "router ospf 1", "router-id 1.1.1.1", "network 10.0.0.0 0.255.255.255 area 0", "end")
+            runCli(e, "R2", "conf t",
+                "int se0/0/0", "ip address 10.255.0.2 255.255.255.252", "no shut", "exit",
+                "router ospf 1", "router-id 2.2.2.2", "network 10.0.0.0 0.255.255.255 area 0", "end")
+            (e.topology.getDevice(DeviceId("R1")) as RouterDevice).triggerRoutingConvergence()
+            (e.topology.getDevice(DeviceId("R2")) as RouterDevice).triggerRoutingConvergence()
+            e.advanceBy(3_000L)
         }
     )
 }

@@ -7,12 +7,17 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -328,18 +333,58 @@ fun TopologyCanvas(
             }
         }
 
-        // Fit All Devices to Viewport button
-        FilledTonalIconButton(
-            onClick = { fitAllDevicesToViewport(devices, canvasWidthPx, canvasHeightPx) },
-            shape = CircleShape,
+        // One-handed Fit / Zoom + / Zoom - controls
+        Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(10.dp)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Default.CenterFocusStrong,
-                contentDescription = "Fit topology to screen"
-            )
+            FilledTonalIconButton(
+                onClick = { fitAllDevicesToViewport(devices, canvasWidthPx, canvasHeightPx) },
+                shape = CircleShape,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CenterFocusStrong,
+                    contentDescription = "Fit topology to screen",
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            FilledTonalIconButton(
+                onClick = {
+                    val center = Offset(canvasWidthPx / 2f, canvasHeightPx / 2f)
+                    val newScale = (scale * 1.25f).coerceIn(0.40f, 2.6f)
+                    val ratio = newScale / scale
+                    panOffset = center - (center - panOffset) * ratio
+                    scale = newScale
+                },
+                shape = CircleShape,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "Zoom in",
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            FilledTonalIconButton(
+                onClick = {
+                    val center = Offset(canvasWidthPx / 2f, canvasHeightPx / 2f)
+                    val newScale = (scale / 1.25f).coerceIn(0.40f, 2.6f)
+                    val ratio = newScale / scale
+                    panOffset = center - (center - panOffset) * ratio
+                    scale = newScale
+                },
+                shape = CircleShape,
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Remove,
+                    contentDescription = "Zoom out",
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
